@@ -1596,6 +1596,27 @@
       // 测试窗口模式：?mode=test 打开独立实验会话（人设可随时改、仅存10轮、不接记忆）
       const TEST_MODE = new URLSearchParams(location.search).get('mode') === 'test';
 
+      // ---------- 访问口令：所有 /api 请求自动带上 ----------
+      // 服务器配了 ACCESS_TOKEN 时会校验（防止公网白嫖 API 额度）。登录通过后存在 localStorage。
+      (function patchFetchForToken() {
+        if (window.__fetchPatched) return;
+        window.__fetchPatched = true;
+        const origFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+          try {
+            const url = typeof input === 'string' ? input : (input && input.url) || '';
+            const tk = localStorage.getItem('access_token') || '';
+            if (tk && url.indexOf('/api/') !== -1) {
+              init = init || {};
+              const headers = Object.assign({}, init.headers || {});
+              headers['X-Access-Token'] = tk;
+              init.headers = headers;
+            }
+          } catch (e) { /* 忽略 */ }
+          return origFetch(input, init);
+        };
+      })();
+
       // ---------- DOM 元素 ----------
       const loginBox = document.getElementById('loginBox');
       const passwordInput = document.getElementById('passwordInput');
@@ -8468,34 +8489,50 @@ let fullReply = '', fullThinking = '', lastThinkChunk = '';
         headerSettingsBtn.appendChild(createMenuIcon());
       }
 
-        function doUnlock() {
-          if (passwordInput.value.trim() === CORRECT_PASSWORD) {
-            loginBox.style.display = 'none';
-            chatApp.style.display = 'flex';
-            const rm = document.getElementById('rememberPass');
-            if (rm && rm.checked) { localStorage.setItem('moPass', passwordInput.value.trim()); localStorage.setItem('moRemember', '1'); }
-            else { localStorage.removeItem('moPass'); localStorage.removeItem('moRemember'); }
-            if (TEST_MODE) loadTestHistory();
-            else {
-              loadHistory();
-              setTimeout(syncLocalReminders, 1500);
-              setTimeout(registerFcmPush, 2500);
-            }
-            userInput.focus(); loginError.style.display = 'none';
-            if (!window._pollStarted) { window._pollStarted = true; setInterval(pollNotifications, 25000); }
-            setTimeout(() => updateTabIndicator(), 80);
-          } else {
-            loginError.style.display = 'block'; passwordInput.value = ''; passwordInput.focus();
+        async function doUnlock() {
+          const pwd = passwordInput.value.trim();
+          if (!pwd) { loginError.style.display = 'block'; return; }
+          // 先问服务器这个口令行不行（服务器没配 ACCESS_TOKEN 时 needToken=false，再用本地密码兜底）
+          let needToken = false;
+          try {
+            const r = await fetch('/api/auth-check?token=' + encodeURIComponent(pwd));
+            const j = await r.json();
+            if (!j.ok) { loginError.style.display = 'block'; passwordInput.value = ''; passwordInput.focus(); return; }
+            needToken = !!j.needToken;
+          } catch (e) {
+            loginError.style.display = 'block'; passwordInput.focus(); return;
           }
+          if (!needToken && pwd !== CORRECT_PASSWORD) {
+            loginError.style.display = 'block'; passwordInput.value = ''; passwordInput.focus(); return;
+          }
+          // 口令有效：存下来，之后所有 /api 请求都会自动带上
+          try { localStorage.setItem('access_token', pwd); } catch (e) {}
+          loginBox.style.display = 'none';
+          chatApp.style.display = 'flex';
+          const rm = document.getElementById('rememberPass');
+          if (rm && rm.checked) { localStorage.setItem('moPass', pwd); localStorage.setItem('moRemember', '1'); }
+          else { localStorage.removeItem('moPass'); localStorage.removeItem('moRemember'); }
+          if (TEST_MODE) loadTestHistory();
+          else {
+            loadHistory();
+            setTimeout(syncLocalReminders, 1500);
+            setTimeout(registerFcmPush, 2500);
+          }
+          userInput.focus(); loginError.style.display = 'none';
+          if (!window._pollStarted) { window._pollStarted = true; setInterval(pollNotifications, 25000); }
+          setTimeout(() => updateTabIndicator(), 80);
         }
         window.doUnlock = doUnlock;
         unlockBtn.addEventListener('click', doUnlock);
-        // 自动登录：本机勾选过"记住密码"就直接进入
+        // 自动登录：本机勾选过"记住密码"就直接进入（口令可能是新设的，不再只认旧密码）
         try {
-          if (localStorage.getItem('moRemember') === '1' && localStorage.getItem('moPass') === CORRECT_PASSWORD) {
-            const rm = document.getElementById('rememberPass'); if (rm) rm.checked = true;
-            passwordInput.value = CORRECT_PASSWORD;
-            setTimeout(doUnlock, 60);
+          if (localStorage.getItem('moRemember') === '1') {
+            const saved = localStorage.getItem('moPass') || localStorage.getItem('access_token') || '';
+            if (saved) {
+              const rm = document.getElementById('rememberPass'); if (rm) rm.checked = true;
+              passwordInput.value = saved;
+              setTimeout(doUnlock, 60);
+            }
           }
         } catch (e) { /* 隐私模式等场景忽略 */ }
       passwordInput.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); unlockBtn.click(); } });

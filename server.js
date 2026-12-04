@@ -138,9 +138,34 @@ app.use(express.json({ limit: '40mb' }));
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Access-Token');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
+});
+
+// ================== 访问口令（保护所有 /api/*） ==================
+// 背景（2026-12-05）：仓库是公开的、域名可猜，而 /api/chat、/api/regenerate、
+// /api/aevum/mo-view/generate 等十几个接口都能触发 DeepSeek 调用且**无需任何鉴权**——
+// 任何人扫到就能用雪的 key 烧钱，且多数接口不写聊天记录、事后查不出来。
+// 规则：配了环境变量 ACCESS_TOKEN 就强制校验（请求头 X-Access-Token 或 ?token=）；
+//       没配则不校验（本地开发保持原样）。
+// 例外：口令校验接口自己、以及健康检查。
+const ACCESS_TOKEN = process.env.ACCESS_TOKEN || '';
+function accessTokenOf(req) {
+  return String((req.headers && req.headers['x-access-token']) || (req.query && req.query.token) || '').trim();
+}
+app.get('/api/auth-check', (req, res) => {
+  const got = accessTokenOf(req);
+  res.json({ ok: !ACCESS_TOKEN || got === ACCESS_TOKEN, needToken: !!ACCESS_TOKEN });
+});
+app.use('/api', (req, res, next) => {
+  if (!ACCESS_TOKEN) return next();               // 未配置口令：不拦（本地/兼容）
+  // 这些路径自带密钥校验，不能再用全局口令拦（否则外部定时器/玩具/沙盒会全线 401）
+  const selfAuth = ['/auth-check', '/shadow-push', '/toy/', '/debug/'];
+  if (selfAuth.some(p => req.path === p || req.path.startsWith(p))) return next();
+  if (accessTokenOf(req) === ACCESS_TOKEN) return next();
+  console.warn('🚫 [auth] 拒绝未授权请求:', req.method, req.path, '| ip=', req.ip || '');
+  res.status(401).json({ error: 'unauthorized' });
 });
 const port = process.env.PORT || 3000;
 

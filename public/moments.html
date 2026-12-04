@@ -336,6 +336,24 @@
     <div id="momentList"></div>
 
     <script>
+        // 访问口令：所有 /api 请求自动带上（和主页面共用同一个 localStorage）
+        (function () {
+            const origFetch = window.fetch.bind(window);
+            window.fetch = function (input, init) {
+                try {
+                    const url = typeof input === 'string' ? input : (input && input.url) || '';
+                    const tk = localStorage.getItem('access_token') || '';
+                    if (tk && url.indexOf('/api/') !== -1) {
+                        init = init || {};
+                        const headers = Object.assign({}, init.headers || {});
+                        headers['X-Access-Token'] = tk;
+                        init.headers = headers;
+                    }
+                } catch (e) { /* 忽略 */ }
+                return origFetch(input, init);
+            };
+        })();
+
         const API = '';
 
         // 跟随小屋页面的字体设置（中文/英文分开）
