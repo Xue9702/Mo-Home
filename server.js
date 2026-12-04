@@ -37,7 +37,9 @@ const MOMENTS_COMMENT_REPLY_MIN = 3; // 评论回复最短延迟
 const MOMENTS_COMMENT_REPLY_MAX = 8; // 评论回复最长延迟
 
 // ================== 识图（阿里云百炼视觉模型）配置 ==================
-const DASHSCOPE_API_KEY = process.env.DASHSCOPE_API_KEY || '';
+// 注意：密钥改成"运行时读环境变量"，这样前端保存的新 key 能立即生效
+// （模块加载时读成常量的话，之后注入的 process.env 就白改了）
+const getDashscopeKey = () => process.env.DASHSCOPE_API_KEY || '';
 const VISION_MODEL = process.env.VISION_MODEL || 'qwen3.5-omni-plus';
 const DASHSCOPE_BASE_URL = process.env.DASHSCOPE_BASE_URL || 'https://dashscope.aliyuncs.com/compatible-mode/v1';
 
@@ -52,7 +54,7 @@ const DASHSCOPE_BASE_URL = process.env.DASHSCOPE_BASE_URL || 'https://dashscope.
 // ⚠️ 换模型 = 换向量空间：历史向量必须用 scripts/reindex-embeddings*.js 全量重算，否则召回是乱的。
 const EMBED_STYLE = (process.env.AEVUM_EMBED_STYLE || 'openai').toLowerCase();
 const EMBED_BASE_URL = process.env.AEVUM_EMBED_BASE_URL || DASHSCOPE_BASE_URL;
-const EMBED_API_KEY = process.env.AEVUM_EMBED_API_KEY || DASHSCOPE_API_KEY;
+const getEmbedApiKey = () => process.env.AEVUM_EMBED_API_KEY || process.env.DASHSCOPE_API_KEY || '';
 const EMBED_DIM = process.env.AEVUM_EMBED_DIM === undefined ? 1024 : (Number(process.env.AEVUM_EMBED_DIM) || 0);
 
 // ================== Web Push 推送配置（闹钟/提醒） ==================
@@ -1499,6 +1501,90 @@ app.post('/api/model-config', async (req, res) => {
   }
 });
 
+// ================== API 密钥管理（存数据库，前端只看打码值） ==================
+// 雪的要求（2026-12-05，余额被盗刷之后）：key 只在她能控的地方——
+//   前端「设置 → 密钥」输入一次（存 model_config），或 Render 环境变量；别处一律不填。
+// 数据库里有值时**覆盖**环境变量（前端保存后立即生效，不用改 Render）。
+const SECRET_ENV_MAP = {
+  deepseek_api_key: 'DEEPSEEK_API_KEY',
+  dashscope_api_key: 'DASHSCOPE_API_KEY',
+  cloudflare_api_token: 'CLOUDFLARE_API_TOKEN',
+  cloudflare_account_id: 'CLOUDFLARE_ACCOUNT_ID'
+};
+// 打码：sk-d961c****a308（保留首 4 + 尾 4，中间星号）
+function maskSecret(v) {
+  const s = String(v || '');
+  if (!s) return '';
+  if (s.length <= 10) return '*'.repeat(s.length);
+  return s.slice(0, 4) + '*'.repeat(Math.min(16, Math.max(4, s.length - 8))) + s.slice(-4);
+}
+// 从数据库读密钥并注入 process.env（覆盖同名环境变量）
+async function loadSecretsIntoEnv() {
+  try {
+    const { data } = await supabase.from('model_config').select('key,value').in('key', Object.keys(SECRET_ENV_MAP));
+    let n = 0;
+    for (const r of data || []) {
+      const envName = SECRET_ENV_MAP[r.key];
+      const val = String(r.value || '').trim();
+      if (envName && val) { process.env[envName] = val; n++; }
+    }
+    if (n) console.log(`🔑 已从数据库加载 ${n} 个密钥（覆盖环境变量）`);
+    return n;
+  } catch (e) {
+    console.error('加载密钥失败:', e.message);
+    return 0;
+  }
+}
+// 统一的打码输出：数据库优先，其次环境变量
+async function secretsSnapshot() {
+  const { data } = await supabase.from('model_config').select('key,value').in('key', Object.keys(SECRET_ENV_MAP));
+  const out = {};
+  for (const [dbKey, envName] of Object.entries(SECRET_ENV_MAP)) {
+    const row = (data || []).find(r => r.key === dbKey);
+    const fromDb = row ? String(row.value || '').trim() : '';
+    const fromEnv = String(process.env[envName] || '').trim();
+    const effective = fromDb || fromEnv;
+    out[dbKey] = {
+      masked: maskSecret(effective),
+      configured: !!effective,
+      source: fromDb ? 'db' : (fromEnv ? 'env' : '')
+    };
+  }
+  return out;
+}
+app.get('/api/secrets', async (req, res) => {
+  try { res.json({ ok: true, secrets: await secretsSnapshot() }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/secrets', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const now = new Date().toISOString();
+    const upserts = [];
+    for (const dbKey of Object.keys(SECRET_ENV_MAP)) {
+      if (body[dbKey] === undefined) continue;
+      const raw = String(body[dbKey] || '').trim();
+      if (!raw) continue;            // 空 = 不修改
+      if (/\*/.test(raw)) continue;  // 打码值回传 = 不修改
+      if (raw === '__CLEAR__') {
+        await supabase.from('model_config').delete().eq('key', dbKey);
+        delete process.env[SECRET_ENV_MAP[dbKey]];
+        continue;
+      }
+      upserts.push({ key: dbKey, value: raw, updated_at: now });
+    }
+    if (upserts.length) {
+      const { error } = await supabase.from('model_config').upsert(upserts, { onConflict: 'key' });
+      if (error) return res.status(500).json({ error: error.message });
+    }
+    await loadSecretsIntoEnv();
+    console.log('🔑 密钥已更新:', upserts.map(u => u.key).join(', ') || '(无变更)');
+    res.json({ ok: true, secrets: await secretsSnapshot() });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // 活跃回复流快照：记录"默正在回复的半截内容"，供 Capacitor 切后台回来补看进度。
 // 只在内容逐片到达时节流更新（约 1.2s 一次）；recordStream=true 的调用（主对话/重生成/编辑）
 // 才会写入，避免搜索/默札等旁路流覆盖。单进程内存即可。
@@ -2698,8 +2784,8 @@ async function extractFileText(file) {
 // 注意：识图**不走 DeepSeek**（默的对话模型没有视觉），所以换 v4-pro / v4.1 都不影响识图；
 // 识图能不能用只看 DASHSCOPE_API_KEY 和 VISION_MODEL（Render → Environment 里配）。
 async function describeImage(imageDataUrl, userText = '') {
-  if (!DASHSCOPE_API_KEY) {
-    console.error('❌ 识图功能未配置：请在 Render 的环境变量里设置 DASHSCOPE_API_KEY');
+  if (!getDashscopeKey()) {
+    console.error('❌ 识图功能未配置：请在小屋「设置 → 密钥」里填阿里 key，或配置 DASHSCOPE_API_KEY');
     return null;
   }
   // 阿里视觉接口对单图有上限（约 10MB，base64 后体积更大）。超了直接说清楚，别让默以为"看不见"
@@ -2720,7 +2806,7 @@ async function describeImage(imageDataUrl, userText = '') {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${DASHSCOPE_API_KEY}`
+          'Authorization': `Bearer ${getDashscopeKey()}`
         },
         body: JSON.stringify({
           model,
@@ -7707,12 +7793,12 @@ async function getEmbedding(text) {
     }
 
     // 默认：OpenAI 兼容端点（阿里百炼 / 硅基流动 / 其它）
-    if (!EMBED_API_KEY) return null;
+    if (!getEmbedApiKey()) return null;
     const resp = await fetch(`${EMBED_BASE_URL.replace(/\/?$/, '')}/embeddings`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${EMBED_API_KEY}`
+        'Authorization': `Bearer ${getEmbedApiKey()}`
       },
       body: JSON.stringify({
         model: process.env.AEVUM_EMBED_MODEL || getEmbedModel(),
@@ -12651,6 +12737,8 @@ app.listen(port, () => {
   console.log(`✅ 服务已启动，访问端口: ${port}`);
   // 启动即加载模型配置（防止重启后缓存回默认，导致前端切换不生效）
   refreshModelConfig(true).catch(() => {});
+  // 启动即从数据库恢复密钥（覆盖环境变量；前端保存的 key 立即生效）
+  loadSecretsIntoEnv().catch(() => {});
   // 启动即恢复 kisstoy 的 group/device_id 并尝试连云端（share_id 需要雪重新发起分享后更新）
   kisstoyLoadConfig().then(() => { if (kisstoy.group) kisstoyConnect(); }).catch(() => {});
 });

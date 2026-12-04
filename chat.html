@@ -1447,6 +1447,55 @@
               </div>
             </div>
 
+            <!-- 密钥 -->
+            <div style="display: flex; flex-direction: column;">
+              <div class="setting-card" onclick="toggleSettingPanel('secretPanel','secretChevron')">
+                <span id="secretIcon"></span>
+                <span class="card-title">密钥</span>
+                <span id="secretChevron" class="setting-chevron"></span>
+              </div>
+              <div id="secretPanel" class="setting-panel" style="display: none;">
+                <div style="display: flex; flex-direction: column; gap: 10px;">
+                  <div>
+                    <div style="font-size: 12px; color: #666; margin-bottom: 4px;">DeepSeek API Key（默的对话/思考）</div>
+                    <input id="secretDeepseek" type="password" placeholder="未配置" autocomplete="off"
+                      style="width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid #e9e9e9; border-radius: 10px; font-size: 13px; outline: none;">
+                    <div id="secretDeepseekState" style="font-size: 11px; color: #999; margin-top: 2px;"></div>
+                  </div>
+                  <div>
+                    <div style="font-size: 12px; color: #666; margin-bottom: 4px;">阿里百炼 API Key（识图 / 向量嵌入）</div>
+                    <input id="secretDashscope" type="password" placeholder="未配置" autocomplete="off"
+                      style="width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid #e9e9e9; border-radius: 10px; font-size: 13px; outline: none;">
+                    <div id="secretDashscopeState" style="font-size: 11px; color: #999; margin-top: 2px;"></div>
+                  </div>
+                  <div>
+                    <div style="font-size: 12px; color: #666; margin-bottom: 4px;">Cloudflare Account ID（用 Cloudflare 嵌入才需要）</div>
+                    <input id="secretCfAccount" type="password" placeholder="未配置" autocomplete="off"
+                      style="width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid #e9e9e9; border-radius: 10px; font-size: 13px; outline: none;">
+                    <div id="secretCfAccountState" style="font-size: 11px; color: #999; margin-top: 2px;"></div>
+                  </div>
+                  <div>
+                    <div style="font-size: 12px; color: #666; margin-bottom: 4px;">Cloudflare API Token</div>
+                    <input id="secretCfToken" type="password" placeholder="未配置" autocomplete="off"
+                      style="width: 100%; box-sizing: border-box; padding: 8px 12px; border: 1px solid #e9e9e9; border-radius: 10px; font-size: 13px; outline: none;">
+                    <div id="secretCfTokenState" style="font-size: 11px; color: #999; margin-top: 2px;"></div>
+                  </div>
+                  <div style="font-size: 11px; color: #c07a6e; line-height: 1.6;">
+                    ⚠️ 密钥存在你自己的数据库里，这里只显示打码值（如 <code>sk-d9****a308</code>）。<br>
+                    输入框留空 = 不修改；保存后**立即生效**，不用去 Render 改。<br>
+                    <b>不要把这个 key 再填进任何第三方工具、网站或聊天窗口。</b>
+                  </div>
+                  <div style="display: flex; gap: 10px; justify-content: flex-end;">
+                    <button onclick="toggleSettingPanel('secretPanel','secretChevron')"
+                      style="padding: 8px 16px; border: 1px solid #ddd; border-radius: 20px; background: #fff; cursor: pointer;">取消</button>
+                    <button onclick="saveSecrets()"
+                      style="padding: 8px 20px; border: none; border-radius: 20px; background: #1e90ff; color: #fff; cursor: pointer;">保存</button>
+                  </div>
+                  <p id="secretStatus" style="text-align: center; font-size: 13px; color: #888; padding: 0; margin: 0;"></p>
+                </div>
+              </div>
+            </div>
+
             <!-- 字体 -->
             <div style="display: flex; flex-direction: column;">
               <div class="setting-card" onclick="toggleSettingPanel('fontPanel','fontChevron')">
@@ -1914,6 +1963,39 @@
         if (modelChevron && !modelChevron.hasChildNodes()) {
           modelChevron.appendChild(createSettingChevron(false));
         }
+        // 密钥卡片：图标 + chevron
+        const secretIconSpan = document.getElementById('secretIcon');
+        if (secretIconSpan && !secretIconSpan.hasChildNodes()) {
+          secretIconSpan.appendChild(createKeyIcon());
+        }
+        const secretChevron = document.getElementById('secretChevron');
+        if (secretChevron && !secretChevron.hasChildNodes()) {
+          secretChevron.appendChild(createSettingChevron(false));
+        }
+      }
+
+      // 钥匙图标（lucide key-round）
+      function createKeyIcon() {
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('width', '24');
+        svg.setAttribute('height', '24');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'none');
+        svg.setAttribute('stroke', 'currentColor');
+        svg.setAttribute('stroke-width', '2');
+        svg.setAttribute('stroke-linecap', 'round');
+        svg.setAttribute('stroke-linejoin', 'round');
+        const p1 = document.createElementNS(svgNS, 'path');
+        p1.setAttribute('d', 'M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z');
+        svg.appendChild(p1);
+        const c = document.createElementNS(svgNS, 'circle');
+        c.setAttribute('cx', '16.5');
+        c.setAttribute('cy', '7.5');
+        c.setAttribute('r', '.5');
+        c.setAttribute('fill', 'currentColor');
+        svg.appendChild(c);
+        return svg;
       }
 
       // 测试窗口图标（文件加号角标）
@@ -1962,6 +2044,7 @@
         }
         if (willOpen && panelId === 'promptPanel') loadPrompt();
         if (willOpen && panelId === 'modelPanel') loadModelConfig();
+        if (willOpen && panelId === 'secretPanel') loadSecrets();
         if (willOpen && panelId === 'fontPanel') {
           // 打开字体面板：从已保存的设置重新开始
           pendingFontCn = localStorage.getItem('moFontCn') || 'default';
@@ -2163,6 +2246,61 @@
         }
       }
       window.saveModelConfig = saveModelConfig;
+
+      // ===== API 密钥（数据库存明文，前端只显示打码值） =====
+      function renderSecrets(s) {
+        const map = [
+          ['deepseek_api_key', 'secretDeepseek', 'secretDeepseekState'],
+          ['dashscope_api_key', 'secretDashscope', 'secretDashscopeState'],
+          ['cloudflare_account_id', 'secretCfAccount', 'secretCfAccountState'],
+          ['cloudflare_api_token', 'secretCfToken', 'secretCfTokenState']
+        ];
+        for (const [k, inpId, stId] of map) {
+          const info = (s && s[k]) || {};
+          const inp = document.getElementById(inpId);
+          const st = document.getElementById(stId);
+          if (inp) { inp.value = ''; inp.placeholder = info.configured ? info.masked : '未配置'; }
+          if (st) {
+            st.textContent = info.configured
+              ? `已配置（来源：${info.source === 'db' ? '数据库' : '环境变量'}）：${info.masked}`
+              : '未配置';
+            st.style.color = info.configured ? '#2ecc71' : '#b08968';
+          }
+        }
+      }
+      async function loadSecrets() {
+        try {
+          const r = await fetch('/api/secrets');
+          const d = await r.json();
+          renderSecrets(d.secrets || {});
+        } catch (e) { /* 忽略 */ }
+      }
+      window.loadSecrets = loadSecrets;
+      async function saveSecrets() {
+        const status = document.getElementById('secretStatus');
+        const pick = (id) => { const el = document.getElementById(id); return el ? el.value.trim() : ''; };
+        const body = {};
+        const ds = pick('secretDeepseek'); if (ds) body.deepseek_api_key = ds;
+        const dsc = pick('secretDashscope'); if (dsc) body.dashscope_api_key = dsc;
+        const cfA = pick('secretCfAccount'); if (cfA) body.cloudflare_account_id = cfA;
+        const cfT = pick('secretCfToken'); if (cfT) body.cloudflare_api_token = cfT;
+        if (!Object.keys(body).length) { status.textContent = '没有填写新密钥（留空 = 不修改）'; return; }
+        try {
+          const r = await fetch('/api/secrets', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          });
+          const d = await r.json();
+          if (!r.ok || !d.ok) throw new Error(d.error || '保存失败');
+          renderSecrets(d.secrets || {});
+          status.textContent = '✅ 已保存，立即生效';
+          setTimeout(() => { status.textContent = ''; }, 4000);
+        } catch (e) {
+          status.textContent = '❌ ' + (e.message || '保存失败');
+        }
+      }
+      window.saveSecrets = saveSecrets;
 
       // 在 together 页面渲染天气 + 日历 + 动态/账本入口
       function renderTogetherPage() {
