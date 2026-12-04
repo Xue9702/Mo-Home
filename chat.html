@@ -8636,13 +8636,23 @@ let fullReply = '', fullThinking = '', lastThinkChunk = '';
             loginError.style.display = 'block';
           };
           if (!pwd) { showLoginError('请输入访问口令'); return; }
+          // 先清掉 localStorage 里的旧口令：否则 fetch 包装会把它塞进 X-Access-Token 请求头，
+          // 服务器按"头优先"时就会用旧口令覆盖刚输入的新口令（怎么输都提示口令错误）。
+          try { localStorage.removeItem('access_token'); } catch (e) {}
           // 口令只由服务器校验（前端不存任何密码；服务器没配 ACCESS_TOKEN 则拒绝进入，
           // 否则任何人打开页面都能用任意口令登进来）
           let needToken = false;
           try {
             const r = await fetch('/api/auth-check?token=' + encodeURIComponent(pwd));
             const j = await r.json();
-            if (!j.ok) { showLoginError('口令错误，请重试'); passwordInput.value = ''; passwordInput.focus(); return; }
+            if (!j.ok) {
+              showLoginError('口令错误，请重试');
+              // 清掉"记住的旧口令"，避免下次打开又自动填旧值反复失败
+              try { localStorage.removeItem('moPass'); localStorage.removeItem('moRemember'); } catch (e) {}
+              passwordInput.value = '';
+              passwordInput.focus();
+              return;
+            }
             needToken = !!j.needToken;
           } catch (e) {
             showLoginError('连不上服务器，请检查网络'); passwordInput.focus(); return;

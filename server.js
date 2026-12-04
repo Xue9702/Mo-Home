@@ -157,7 +157,10 @@ function accessTokenOf(req) {
   return String((req.headers && req.headers['x-access-token']) || (req.query && req.query.token) || '').trim();
 }
 app.get('/api/auth-check', (req, res) => {
-  const got = accessTokenOf(req);
+  // 登录校验以"刚输入的口令"为准（query 优先）：
+  // 前端 fetch 包装可能把 localStorage 里的旧口令塞进 X-Access-Token 头，
+  // 若头优先，旧口令会覆盖用户刚输入的新口令 → 怎么输都"口令错误"（雪 12/05 踩到）。
+  const got = String((req.query && req.query.token) || (req.headers && req.headers['x-access-token']) || '').trim();
   res.json({ ok: !ACCESS_TOKEN || got === ACCESS_TOKEN, needToken: !!ACCESS_TOKEN });
 });
 app.use('/api', (req, res, next) => {
