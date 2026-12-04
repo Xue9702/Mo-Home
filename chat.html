@@ -5674,7 +5674,9 @@
       let isLoading = false;
       let streamActive = false; // 是否有正在进行的回复流（切后台后回来靠它判断要不要补拉）
       let lastShownMsgId = null; // 页面已显示的最后一条消息 id（补拉增量用）
-      const CORRECT_PASSWORD = '9702520x';
+      // 登录口令只由服务器校验（POST /api/auth-check），前端不再保存任何密码。
+      // 早先这里硬编码过一个明文密码常量——等于把密码印在公开页面上
+      // （任何人 F12 或 curl chat.html 就能看到），2026-12-05 已彻底删除。
 
       // ---------- 工具函数 ----------
       function formatTime(isoString = null) {
@@ -8629,19 +8631,27 @@ let fullReply = '', fullThinking = '', lastThinkChunk = '';
 
         async function doUnlock() {
           const pwd = passwordInput.value.trim();
-          if (!pwd) { loginError.style.display = 'block'; return; }
-          // 先问服务器这个口令行不行（服务器没配 ACCESS_TOKEN 时 needToken=false，再用本地密码兜底）
+          const showLoginError = (msg) => {
+            loginError.textContent = msg;
+            loginError.style.display = 'block';
+          };
+          if (!pwd) { showLoginError('请输入访问口令'); return; }
+          // 口令只由服务器校验（前端不存任何密码；服务器没配 ACCESS_TOKEN 则拒绝进入，
+          // 否则任何人打开页面都能用任意口令登进来）
           let needToken = false;
           try {
             const r = await fetch('/api/auth-check?token=' + encodeURIComponent(pwd));
             const j = await r.json();
-            if (!j.ok) { loginError.style.display = 'block'; passwordInput.value = ''; passwordInput.focus(); return; }
+            if (!j.ok) { showLoginError('口令错误，请重试'); passwordInput.value = ''; passwordInput.focus(); return; }
             needToken = !!j.needToken;
           } catch (e) {
-            loginError.style.display = 'block'; passwordInput.focus(); return;
+            showLoginError('连不上服务器，请检查网络'); passwordInput.focus(); return;
           }
-          if (!needToken && pwd !== CORRECT_PASSWORD) {
-            loginError.style.display = 'block'; passwordInput.value = ''; passwordInput.focus(); return;
+          if (!needToken) {
+            // 服务器还没设 ACCESS_TOKEN：不允许用本地密码蒙混过关
+            showLoginError('服务器未设置访问口令（ACCESS_TOKEN），请先在 Render 里配置');
+            passwordInput.focus();
+            return;
           }
           // 口令有效：存下来，之后所有 /api 请求都会自动带上
           try { localStorage.setItem('access_token', pwd); } catch (e) {}
