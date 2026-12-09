@@ -1653,6 +1653,11 @@ async function callDeepSeekStream(chatMessages, sendSSE, { bufferContent = false
   let fullReply = '';
   let fullThinking = '';
   let contentBuffer = '';
+  // 缓冲模式下的"边收边发"游标：已经通过 SSE 发给前端的正文字符数。
+  // 末尾保留 CONTENT_TAIL_KEEP 个字符不发，防止 [SEARCH_QUERY]/[TOY_CMD] 这类标签
+  // 被提前吐出去（标签最长 ~40 字符，留 64 足够）。
+  let contentSentLen = 0;
+  const CONTENT_TAIL_KEEP = 64;
   let lastThinkChunk = ''; // 记录上一个思考分片，完全相同的重发直接跳过（任意长度）
   const toolCallsMap = new Map(); // 流式分片到达，按 index 累积工具调用
 
@@ -1718,6 +1723,13 @@ async function callDeepSeekStream(chatMessages, sendSSE, { bufferContent = false
             fullReply += c;
             if (bufferContent) {
               contentBuffer += c;
+              // 边收边发：除末尾 64 字符外立即推给前端，让默的话尽快开始"打字"
+              // （原来整段憋到生成完才补发，思考为空时用户会干等 5~6 秒）
+              const safeUpTo = contentBuffer.length - CONTENT_TAIL_KEEP;
+              if (safeUpTo > contentSentLen) {
+                sendSSE({ content: contentBuffer.slice(contentSentLen, safeUpTo) });
+                contentSentLen = safeUpTo;
+              }
             } else {
               sendSSE({ content: c });
             }
@@ -1778,7 +1790,7 @@ async function callDeepSeekStream(chatMessages, sendSSE, { bufferContent = false
   if (recordStream) {
     console.log(`🧠 [思考诊断] model=${getMainModel()} effort=${getThinkingLevel()} 思考=${fullThinking.length}字 正文=${fullReply.length}字 工具=${toolCalls ? toolCalls.length : 0}`);
   }
-  return { fullReply, fullThinking, contentBuffer, toolCalls };
+  return { fullReply, fullThinking, contentBuffer, contentSent: contentSentLen, toolCalls };
 }
 
 // 声明默的联网搜索工具（配置了博查或 Tavily 密钥时启用）
@@ -2074,14 +2086,18 @@ function buildAllTools() {
 // 把第一轮缓存的可见内容分块补发给前端，保持接近“打字”的观感
 // 流式补发：为拦截 [SEARCH_QUERY] 标签缓存的内容，按小间隔逐段补发，
 // 让默的回复看起来是流式打出来的（思考内容仍实时转发）
-async function flushBufferedContent(contentBuffer, sendSSE, chunkSize = 16, delayMs = 60) {
+async function flushBufferedContent(contentBuffer, sendSSE, chunkSize = 16, delayMs = 60, fromLen = 0) {
   if (!contentBuffer) return;
+  // fromLen：已经通过"边收边发"推给前端的字符数（见 callDeepSeekStream 的 contentSent），
+  // 这里只补剩下从没发过的部分，避免重复显示。
+  const tail = contentBuffer.slice(Math.max(0, fromLen || 0));
+  if (!tail) return;
   // 总时长封顶：短回复维持原来的"打字"节奏，长回复不再按固定 60ms/段干等。
   // 原来 1000 字要补发约 3.7 秒——模型早就写完了，雪却还在等气泡一个字一个字冒出来。
-  const chunks = Math.ceil(contentBuffer.length / chunkSize);
+  const chunks = Math.ceil(tail.length / chunkSize);
   const step = chunks > 1 ? Math.min(delayMs, Math.max(0, Math.floor(900 / chunks))) : 0;
-  for (let i = 0; i < contentBuffer.length; i += chunkSize) {
-    sendSSE({ content: contentBuffer.substring(i, i + chunkSize) });
+  for (let i = 0; i < tail.length; i += chunkSize) {
+    sendSSE({ content: tail.substring(i, i + chunkSize) });
     if (step > 0) await new Promise(r => setTimeout(r, step));
   }
 }
@@ -2951,30 +2967,10 @@ app.post('/api/chat', async (req, res) => {
 
     // 若 image_data 列尚未在 Supabase 中创建，则降级为纯文本保存，聊天不中断
     let userData = null, userError = null;
-    const insertResult = await supabase.from('messages').insert([userMessage]).select();
-    if (insertResult.error && (image || file) && /image_data|image_alt|file_name|file_text/.test(insertResult.error.message)) {
-      console.warn('⚠️ 附件列不存在，降级为纯文本保存（请在 Supabase 执行 ALTER TABLE 开启附件持久化）');
-      const fallback = await supabase
-        .from('messages')
-        .insert([{
-          ...userMessage,
-          image_data: undefined,
-          image_alt: undefined,
-          file_name: undefined,
-          file_text: undefined
-        }])
-        .select();
-      userData = fallback.data;
-      userError = fallback.error;
-    } else {
-      userData = insertResult.data;
-      userError = insertResult.error;
-    }
-
-    if (userError) {
-      console.error('保存用户消息失败:', userError);
-    }
-    lap('用户消息已保存');
+    // 先发起插入但**不等待**：注入阶段完全不依赖 userData（它只在上面的 arousal 事件
+    // 和后面的记忆提取里用到），等注入跑完再收结果——省掉一次纯串行的往返（~0.7s）。
+    const insertPromise = supabase.from('messages').insert([userMessage]).select();
+    lap('用户消息已发起落库（不阻塞注入）');
 
     // 下面这些读取彼此不依赖，并行发起；原本逐个 await 串行，把七八次网络往返白白累加了。
     // Aevum v3.0：记忆海召回 → 记忆书场景 → 记忆心（我眼里的默/画像/承诺）→ 计划
@@ -2994,6 +2990,27 @@ app.post('/api/chat', async (req, res) => {
       timedInj('stardew', getStardewContext(req.body.stardewBrief))
     ]);
     lap('注入准备完成（记忆/情绪/天气/待办等已并行拉取）');
+    // 收用户消息的落库结果（此时通常已经完成，几乎零等待）；附件列缺失时降级为纯文本
+    const insertResult = await insertPromise;
+    if (insertResult.error && (image || file) && /image_data|image_alt|file_name|file_text/.test(insertResult.error.message)) {
+      console.warn('⚠️ 附件列不存在，降级为纯文本保存（请在 Supabase 执行 ALTER TABLE 开启附件持久化）');
+      const fallback = await supabase
+        .from('messages')
+        .insert([{
+          ...userMessage,
+          image_data: undefined,
+          image_alt: undefined,
+          file_name: undefined,
+          file_text: undefined
+        }])
+        .select();
+      userData = fallback.data;
+      userError = fallback.error;
+    } else {
+      userData = insertResult.data;
+      userError = insertResult.error;
+    }
+    if (userError) console.error('保存用户消息失败:', userError);
     // 从数据库读取最新的 system prompt
     const promptData = promptRes && promptRes.data;
     const moodContext = buildMoodPromptText(moodSnapshot);
@@ -3127,7 +3144,7 @@ app.post('/api/chat', async (req, res) => {
     if (first.error) {
       // 中断时若已有部分内容：补发给当前设备，并存一条可见回复，避免"消失"
       if (first.fullReply || first.fullThinking) {
-        await flushBufferedContent(first.contentBuffer || first.fullReply, sendSSE).catch(() => {});
+        await flushBufferedContent(first.contentBuffer || first.fullReply, sendSSE, 16, 60, first.contentSent || 0).catch(() => {});
         await savePartialAssistant(first.fullReply, first.fullThinking);
       }
       sendSSE({ error: first.error });
@@ -3177,7 +3194,7 @@ app.post('/api/chat', async (req, res) => {
 
     // 星露谷：第一轮模型调用了农场工具 → 先补发过渡语，再进入"农场行动"接续轮
     if (first.toolCalls && first.toolCalls.some(tc => isStardewToolName(tc.function?.name))) {
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       sendSSE({ done: true });
       sendSSE({ stardewStart: true });
       const phase = await runStardewToolLoop({ chatMessages, sendSSE, initialToolCalls: first.toolCalls, initialReply: fullReply });
@@ -3219,7 +3236,7 @@ app.post('/api/chat', async (req, res) => {
       console.log('🧠 记忆翻查完成，最终回复长度:', fullReply.length);
     } else if (mozhaRead) {
       // 翻阅默札：第一轮过渡语气泡收尾，第二轮接续
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       sendSSE({ done: true });
       sendSSE({ mozhaStart: true });
       const phase = await runMozhaPhase({ chatMessages, systemPrompt, sendSSE });
@@ -3276,7 +3293,7 @@ app.post('/api/chat', async (req, res) => {
       fullReply = toyRes2.reply;
     } else {
       // 未触发搜索：把缓存的可见内容分块补发给前端
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       console.log('📊 流式读取完成，fullReply 长度:', fullReply.length, 'fullThinking 长度:', fullThinking.length);
     }
 
@@ -3723,7 +3740,7 @@ app.post('/api/regenerate', async (req, res) => {
 
     if (first.error) {
       if (first.fullReply || first.fullThinking) {
-        await flushBufferedContent(first.contentBuffer || first.fullReply, sendSSE).catch(() => {});
+        await flushBufferedContent(first.contentBuffer || first.fullReply, sendSSE, 16, 60, first.contentSent || 0).catch(() => {});
         await savePartialAssistantGrouped(first.fullReply, first.fullThinking, groupId, nextVersion, targetMsg.session_id);
       }
       sendSSE({ error: first.error });
@@ -3765,7 +3782,7 @@ app.post('/api/regenerate', async (req, res) => {
     // v3.1 函数调用：动态/玩具/默札副作用；默札翻阅在重新生成时同样接续
     const toolSideEffects = await executeSideEffectTools(first.toolCalls, sendSSE);
     if (toolSideEffects.mozhaRead) {
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       sendSSE({ done: true });
       sendSSE({ mozhaStart: true });
       const mPhase = await runMozhaPhase({ chatMessages, systemPrompt, sendSSE });
@@ -3787,7 +3804,7 @@ app.post('/api/regenerate', async (req, res) => {
 
     // 星露谷：重新生成时模型调用农场工具 → 进入"农场行动"接续轮
     if (first.toolCalls && first.toolCalls.some(tc => isStardewToolName(tc.function?.name))) {
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       sendSSE({ done: true });
       sendSSE({ stardewStart: true });
       const phase = await runStardewToolLoop({ chatMessages, sendSSE, initialToolCalls: first.toolCalls, initialReply: fullReply });
@@ -3859,7 +3876,7 @@ app.post('/api/regenerate', async (req, res) => {
       fullReply = toyRes2.reply;
     } else {
       // 未触发搜索：把缓存的可见内容分块补发给前端
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
     }
 
 
@@ -8027,7 +8044,9 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
         if (!embedding || !embedding.length) return { rows: [], simMap: new Map() };
         const { data: scored, error: scoredErr } = await supabase.rpc('match_aevum_memories_scored', {
           query_embedding: embedding,
-          match_count: 12
+          // 只取 8 个候选（原来 12）：后面还要按相似度/时间二次筛选，多取的 4 条几乎用不上，
+          // 但会让向量检索多扫一圈，直接拖慢每次回答（2026-12-09）
+          match_count: 8
         });
         if (!scoredErr && Array.isArray(scored) && scored.length) {
           const { data: rows } = await supabase
@@ -8039,7 +8058,7 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
         // v13 SQL 未执行：回退旧 RPC（无相似度）
         const { data, error } = await supabase.rpc('match_aevum_memories', {
           query_embedding: embedding,
-          match_count: 12
+          match_count: 8
         });
         if (!error && Array.isArray(data) && data.length) return { rows: data, simMap: new Map() };
         return { rows: [], simMap: new Map() };
@@ -11483,7 +11502,7 @@ app.post('/api/edit-message', async (req, res) => {
 
     if (first.error) {
       if (first.fullReply || first.fullThinking) {
-        await flushBufferedContent(first.contentBuffer || first.fullReply, sendSSE).catch(() => {});
+        await flushBufferedContent(first.contentBuffer || first.fullReply, sendSSE, 16, 60, first.contentSent || 0).catch(() => {});
         await savePartialAssistantGrouped(first.fullReply, first.fullThinking, groupId, newVersion, originalMsg.session_id);
       }
       sendSSE({ error: first.error });
@@ -11525,7 +11544,7 @@ app.post('/api/edit-message', async (req, res) => {
     // v3.1 函数调用：动态/玩具/默札副作用；默札翻阅在编辑后生成时同样接续
     const toolSideEffects = await executeSideEffectTools(first.toolCalls, sendSSE);
     if (toolSideEffects.mozhaRead) {
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       sendSSE({ done: true });
       sendSSE({ mozhaStart: true });
       const mPhase = await runMozhaPhase({ chatMessages, systemPrompt, sendSSE });
@@ -11547,7 +11566,7 @@ app.post('/api/edit-message', async (req, res) => {
 
     // 星露谷：编辑后生成时模型调用农场工具 → 进入"农场行动"接续轮
     if (first.toolCalls && first.toolCalls.some(tc => isStardewToolName(tc.function?.name))) {
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       sendSSE({ done: true });
       sendSSE({ stardewStart: true });
       const phase = await runStardewToolLoop({ chatMessages, sendSSE, initialToolCalls: first.toolCalls, initialReply: fullReply });
@@ -11619,7 +11638,7 @@ app.post('/api/edit-message', async (req, res) => {
       fullReply = toyRes2.reply;
     } else {
       // 未触发搜索：把缓存的可见内容分块补发给前端
-      await flushBufferedContent(first.contentBuffer, sendSSE);
+      await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
     }
 
 
