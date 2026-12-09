@@ -2936,7 +2936,8 @@ app.post('/api/chat', async (req, res) => {
       firstTokenAt = Date.now();
       console.log(`⏱️ [chat] 首字 +${firstTokenAt - T0}ms`);
     }
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    // 客户端断开（App 切后台/关页面）后 res.write 会失败，绝不能因此中断生成或丢消息
+    try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch (e) { /* 客户端已断开，忽略 */ }
   };
 
   // 声明在 try 外：流式中断时也能拿到已生成的部分内容用于抢救保存
@@ -3638,7 +3639,7 @@ app.post('/api/regenerate', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
 
   const sendSSE = (data) => {
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch (e) { /* 客户端已断开 */ }
   };
 
   try {
@@ -11420,7 +11421,7 @@ app.post('/api/edit-message', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
 
   const sendSSE = (data) => {
-    res.write(`data: ${JSON.stringify(data)}\n\n`);
+    try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch (e) { /* 客户端已断开 */ }
   };
 
   try {
@@ -12477,7 +12478,7 @@ app.post('/api/stardew/autonomy/tick', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
-  const sendSSE = (d) => res.write(`data: ${JSON.stringify(d)}\n\n`);
+  const sendSSE = (d) => { try { res.write(`data: ${JSON.stringify(d)}\n\n`); } catch (e) { /* 客户端已断开 */ } };
   try {
     if (!stardewAutonomyOn) { sendSSE({ error: '自主模式未开启' }); return res.end(); }
     if (stardewAutonomyBusy) { sendSSE({ error: '上一轮自主行动还在进行中' }); return res.end(); }
@@ -12663,7 +12664,7 @@ app.post('/api/stardew/trigger', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
-  const sendSSE = (data) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+  const sendSSE = (data) => { try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch (e) { /* 客户端已断开 */ } };
   try {
     const { summary, stateBrief, log } = req.body || {};
     const text = String(summary || '').trim();
@@ -12853,7 +12854,7 @@ app.post('/api/test/chat', async (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
-  const sendSSE = (d) => res.write(`data: ${JSON.stringify(d)}\n\n`);
+  const sendSSE = (d) => { try { res.write(`data: ${JSON.stringify(d)}\n\n`); } catch (e) { /* 客户端已断开 */ } };
   try {
     const content = String(req.body?.content || '').trim();
     const persona = String(req.body?.persona || '').trim();

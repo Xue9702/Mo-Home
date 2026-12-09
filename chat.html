@@ -5674,6 +5674,10 @@
       let isLoading = false;
       let streamActive = false; // 是否有正在进行的回复流（切后台后回来靠它判断要不要补拉）
       let lastShownMsgId = null; // 页面已显示的最后一条消息 id（补拉增量用）
+      // 还在等一条回复：{ afterId, at }。done 或补拉成功才清空。
+      // ⚠️ 不能用 streamActive 判断要不要补拉——切后台时 SSE 断开会让 finally 把它置回 false，
+      // 于是切回前台时补拉逻辑直接 return，默的回复就"消失"了（雪反复遇到，2026-12-10 修）。
+      let pendingReply = null;
       // 登录口令只由服务器校验（POST /api/auth-check），前端不再保存任何密码。
       // 早先这里硬编码过一个明文密码常量——等于把密码印在公开页面上
       // （任何人 F12 或 curl chat.html 就能看到），2026-12-05 已彻底删除。
@@ -6706,7 +6710,8 @@
 
       // 从后台切回时：若刚才在等回复（SSE 可能断了），轮询补拉直到看到完整回复
       async function resumeAfterBackground() {
-        if (!streamActive && !isLoading) return; // 没有进行中的回复，不需要补拉
+        // 用 pendingReply 判断，不用 streamActive：切后台时 finally 已把 streamActive 置 false
+        if (!pendingReply && !isLoading) return; // 没有在等的回复，不需要补拉
         // 若流式气泡还在且 SSE 可能恢复：先等 2s 看它是否自己继续；仍无进展才补拉
         await new Promise(r => setTimeout(r, 2000));
         if (document.hidden) return;
@@ -6716,7 +6721,7 @@
           if (m.parentNode && m.id !== 'livePreviewMsg') m.remove();
         });
         // 补拉基准 = 发送那一刻的最后消息 id（固定），而不是实时取——实时取可能因中途渲染偏大/偏小导致漏拉或重复
-        const afterId = lastShownMsgId || currentShownMsgId();
+        const afterId = (pendingReply && pendingReply.afterId) || lastShownMsgId || currentShownMsgId();
         if (!afterId) return;
         // 半截预览气泡：服务器仍在生成时显示"默正在回复…（部分内容实时同步）"
         let liveBubble = null;
@@ -6759,7 +6764,7 @@
             if (sawNew) {
               const allAsst = messageList.querySelectorAll('.message.assistant');
               const last = allAsst[allAsst.length - 1];
-              if (last && last.dataset.messageId) { removeLivePreview(); break; } // 完整回复已到
+              if (last && last.dataset.messageId) { pendingReply = null; removeLivePreview(); break; } // 完整回复已到
             }
             if (!stillLive && !sawNew) {
               // 服务器没在生成、也没新消息 → 可能回复已完成或从未开始；再等 1 轮确认
@@ -6768,6 +6773,11 @@
           await new Promise(r => setTimeout(r, 2000));
         }
         removeLivePreview();
+        // 轮询 ~30 秒仍没拿到完整回复：放弃等待（免得每次切回都重轮询），下次刷新页面会从历史里看到
+        if (pendingReply) {
+          console.warn('切回补拉超时：服务端可能仍在生成，稍后刷新可见');
+          pendingReply = null;
+        }
       }
       window.resumeAfterBackground = resumeAfterBackground;
 
@@ -7158,6 +7168,7 @@
 
         isLoading = true; streamActive = true; sendBtn.disabled = true;
         lastShownMsgId = currentShownMsgId(); // 记录发送前最后消息 id，作补拉基准（防补拉重复渲染旧内容）
+        pendingReply = { afterId: lastShownMsgId, at: Date.now() }; // 标记"还在等这条回复"
 
         // 创建流式消息容器
         const msgDiv = document.createElement('div');
@@ -7319,6 +7330,7 @@
                 }
 
                 if (json.done) {
+                  pendingReply = null; // 收到完整回复：标记清零，切后台回来就不必补拉
                   // 1. 收尾：有思考则补上折叠按钮+时间戳，无思考则移除空容器并在气泡上方补时间戳
                   finalizeStreamingMessage(currentMsgDiv, currentThinkDiv, currentBubble, !!fullThinking || searchPhaseActive);
 
@@ -7361,7 +7373,13 @@
           }
         } catch (err) {
           console.error('发送消息失败:', err);
-          currentBubble.textContent = '❌ 请求失败：' + err.message;
+          // 切后台时 WebView 被挂起、SSE 必然断开：这不是"请求失败"，安静等切回后的补拉
+          if (document.hidden) {
+            // 保留 pendingReply，由 resumeAfterBackground 去补拉服务器已保存的回复
+          } else {
+            currentBubble.textContent = '❌ 请求失败：' + err.message;
+            pendingReply = null;
+          }
         } finally {
           isLoading = false;
           streamActive = false;
