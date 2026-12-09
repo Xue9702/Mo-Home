@@ -135,7 +135,7 @@ async function updatePushState(lastPushTimeISO, cooldownMinutes) {
 }
 
 const app = express();
-app.use(express.json({ limit: '40mb' }));
+app.use(express.json({ limit: '50mb' }));
 // CORS：允许 Capacitor App / 手机 webview（capacitor://localhost、https://localhost 等）跨域访问
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');

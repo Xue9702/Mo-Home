@@ -8809,7 +8809,8 @@ let fullReply = '', fullThinking = '', lastThinkChunk = '';
         const file = imageInput.files && imageInput.files[0];
         if (!file) return;
         if (!file.type.startsWith('image/')) { alert('请选择图片文件'); imageInput.value = ''; return; }
-        if (file.size > 20 * 1024 * 1024) { alert('图片不能超过 20MB'); imageInput.value = ''; return; }
+        // 图片上限 30MB：超过 1.5MB 会自动压缩，实际传给服务器的是压缩后的体积
+        if (file.size > 30 * 1024 * 1024) { alert('图片不能超过 30MB'); imageInput.value = ''; return; }
         const reader = new FileReader();
         reader.onload = async () => {
           let dataUrl = reader.result;
@@ -8833,7 +8834,8 @@ let fullReply = '', fullThinking = '', lastThinkChunk = '';
       fileInput.addEventListener('change', () => {
         const file = fileInput.files && fileInput.files[0];
         if (!file) return;
-        if (file.size > 20 * 1024 * 1024) { alert('文件不能超过 20MB'); fileInput.value = ''; return; }
+        // 文件上限 30MB（base64 后约 40MB，服务端 JSON 上限 50mb 留足余量）
+        if (file.size > 30 * 1024 * 1024) { alert('文件不能超过 30MB'); fileInput.value = ''; return; }
         const reader = new FileReader();
         reader.onload = () => {
           pendingFile = { name: file.name, type: file.type || '', data: reader.result };
