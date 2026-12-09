@@ -2209,14 +2209,49 @@ async function runSearchPhase({ query, chatMessages, basePrompt = '', sendSSE, l
 // 新提取的记忆用 {AGENT}/{USER} 占位符（{OTHER}=Xylos 等系统角色保持原名），这里统一替换；
 // 旧文本走"默→我 / 雪→夫人"的兜底替换。Xylos/X 是默与雪都认识的小屋管家，保留本名不替换。
 function perspectiveConvert(text) {
-  return String(text || '')
+  // 组词保护：这些词里的"雪"是自然词或昵称，不是称呼，不能被换成"夫人"
+  // （雪 12/09 抓到：院子里小鸡取名"雪球"，召回注入时被转成了"夫人球"）
+  // 长的排前面，"雪里红/雪媚娘"这类三字词优先于"雪里"。
+  const XUE_WORDS = [
+    '雪里红', '雪里蕻', '雪媚娘', '雪花膏', '雪尼尔',
+    '雪球', '雪花', '雪人', '雪山', '雪糕', '雪碧', '雪梨', '雪景', '雪地', '雪夜',
+    '雪水', '雪峰', '雪松', '雪莲', '雪原', '雪片', '雪堆', '雪铲', '雪仗', '雪茄',
+    '雪菜', '雪豆', '雪白', '雪亮', '雪青', '雪中', '雪下', '雪里', '雪天', '雪季',
+    '雪国', '雪乡', '雪域', '雪线', '雪崩', '雪橇', '雪板', '雪场', '雪道', '雪纺',
+    '白雪', '下雪', '初雪', '瑞雪', '冰雪', '雨雪', '积雪', '残雪', '融雪', '飞雪',
+    '飘雪', '风雪', '大雪', '小雪', '冬雪', '春雪', '雪夜', '雪白'
+  ];
+  // 组词保护："默"出现在这些词里是普通词，不是默的名字
+  const MO_WORDS = [
+    '潜移默化', '默不作声', '下意识',
+    '沉默', '幽默', '默契', '默认', '默默', '静默', '缄默', '潜默', '隐默',
+    '默许', '默念', '默写', '默哀', '默读', '默剧', '默片', '默然', '默克尔'
+  ];
+  let out = String(text || '');
+  const marks = new Map();
+  let seq = 0;
+  const protect = (words) => {
+    // 长词先替换，避免"雪里红"被"雪里"截断
+    for (const w of words.slice().sort((a, b) => b.length - a.length)) {
+      if (!out.includes(w)) continue;
+      const tag = `\u0002P${seq++}\u0002`;
+      marks.set(tag, w);
+      out = out.split(w).join(tag);
+    }
+  };
+  protect(XUE_WORDS);
+  protect(MO_WORDS);
+  out = out
     .replace(/\{AGENT\}/g, '我')
     .replace(/\{USER\}/g, '夫人')
-    // 专有名词先保护起来，避免"默札/苏默"被误替换成"我札/苏我"；Xylos/X 不在此列
+    // 专有名词先保护起来，避免"默札/苏默"被误替换成"我札/苏我"
     .replace(/默札/g, '\u0000MOZHA\u0000')
     .replace(/苏默/g, '\u0000SUMO\u0000')
     .replace(/默/g, '我')
-    .replace(/雪/g, '夫人')
+    .replace(/雪/g, '夫人');
+  // 还原被保护的组词
+  out = out.replace(/\u0002P\d+\u0002/g, (m) => marks.get(m) || m);
+  return out
     .replace(/\u0000MOZHA\u0000/g, '默札')
     .replace(/\u0000SUMO\u0000/g, '苏默');
 }
