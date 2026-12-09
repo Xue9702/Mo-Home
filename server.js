@@ -2788,8 +2788,13 @@ async function loadLatestHistory(sessionId, limit = 50) {
 }
 
 // 按"轮"取最近聊天：攒够 N 个 user 消息（含其后 assistant），返回时间正序的连续消息
-// 用途：上下文预览/历史注入按轮数而非字数上限（与 20 轮锁定窗口语义对齐）
-async function loadLatestRounds(sessionId, rounds = 20) {
+// 对话注入的历史轮数：最近 N 轮进上下文。
+// ⚠️ 记忆召回里的"锁定窗口"必须用同一个值（否则 12~20 轮之间既不在上下文、又被召回排除 → 断档）。
+// 2026-12-09 从 20 降到 12：上下文更聚焦，远期内容交给记忆召回。
+const CHAT_CONTEXT_ROUNDS = 12;
+
+// 用途：上下文预览/历史注入按轮数而非字数上限（与锁定窗口语义对齐）
+async function loadLatestRounds(sessionId, rounds = CHAT_CONTEXT_ROUNDS) {
   // 取多少条原始消息：原来固定 200（→ 实际 SQL limit 600 条），
   // 而这里最终只用最后 20 轮。降 80（SQL limit 240 条）已足够覆盖版本分组，
   // 单次查询体积减少约 60%，历史加载从 ~1.8s 降到 ~0.8s（2026-12-09 实测）。
@@ -2945,7 +2950,7 @@ app.post('/api/chat', async (req, res) => {
     const [rawImageAlt, rawFileText, rawHistory, prevUserRes] = await Promise.all([
       (image && useAliVision) ? describeImage(image, text) : Promise.resolve(null),
       file ? extractFileText(file) : Promise.resolve(null),
-      loadLatestRounds(1, 20),
+      loadLatestRounds(1, CHAT_CONTEXT_ROUNDS),
       supabase
         .from('messages')
         .select('created_at')
@@ -2966,10 +2971,27 @@ app.post('/api/chat', async (req, res) => {
     const fileText = file ? rawFileText : null;
 
     // 加载历史消息（近 20 轮，非 5000 字上限；单条超长消息仍截断）
-    const historyMessages = (rawHistory || []).map(msg => ({
-      role: msg.role,
-      content: trimContextMessage(msg.content)
-    }));
+    // 历史消息加相对时间前缀，并在"空了一段"的地方标出间隔。
+    // 起因（雪 12/09）：她一天只聊五六轮，默拿到历史时不知道中间隔了几小时，
+    // 只能自己猜时间，思考里反复纠结"系统时间和语境对不上"。
+    // 做法：每条前缀 [X小时前]；相邻消息间隔 > 30 分钟时，前缀里追加"距上一条隔了 X"。
+    const GAP_THRESHOLD_MS = 30 * 60000;
+    const historyMessages = [];
+    {
+      let prevAt = 0;
+      for (const msg of (rawHistory || [])) {
+        const at = msg.created_at ? new Date(msg.created_at).getTime() : 0;
+        let label = at ? relativeTimeLabel(msg.created_at) : '';
+        if (at && prevAt && (at - prevAt) > GAP_THRESHOLD_MS) {
+          label = label ? `${label}，距上一条隔了 ${gapLabel(at - prevAt)}` : `距上一条隔了 ${gapLabel(at - prevAt)}`;
+        }
+        historyMessages.push({
+          role: msg.role,
+          content: (label ? `[${label}] ` : '') + trimContextMessage(msg.content)
+        });
+        if (at) prevAt = at;
+      }
+    }
     // 历史原文拼接：召回的命中若已在历史里则不再重复注入
     const historyText = historyMessages.map(m => String(m.content || '')).join('\n');
 
@@ -3521,7 +3543,7 @@ app.post('/api/context-preview', async (req, res) => {
   try {
     const text = String(req.body?.message || '').trim() || '（示例消息）';
     // 近 20 轮聊天记录（非 5000 字上限）：按轮取，超长单条仍截断
-    const recentHistory = await loadLatestRounds(1, 20);
+    const recentHistory = await loadLatestRounds(1, CHAT_CONTEXT_ROUNDS);
     const historyText = recentHistory.map(m => String(m.content || '')).join('\n');
     const memoryContext = await buildMemoryContext(text, { historyText });
     const toyManualContext = await getToyManualContext(req.body?.toyManual);
@@ -7654,6 +7676,33 @@ function trimContextMessage(content, maxLen = 1000) {
   return s.slice(0, maxLen) + '\n…（消息过长，已截断）';
 }
 
+// 相对时间标签：模型对"5小时前"的敏感度远高于"23:41"这种绝对时间戳。
+// 用于给历史消息加时间前缀，让默自己感知"中间隔了多久"。
+function relativeTimeLabel(iso, nowMs = Date.now()) {
+  const t = new Date(iso).getTime();
+  if (!isFinite(t)) return '';
+  const min = Math.floor(Math.max(0, nowMs - t) / 60000);
+  if (min < 1) return '刚刚';
+  if (min < 60) return `${min}分钟前`;
+  const h = Math.floor(min / 60);
+  if (h < 6) return `${h}小时前`;
+  if (h < 12) return '半天前';
+  if (h < 24) return `${h}小时前`;
+  const d = Math.floor(h / 24);
+  if (d === 1) return '昨天';
+  if (d < 7) return `${d}天前`;
+  return `${Math.floor(d / 7)}周前`;
+}
+
+// 间隔描述：两条消息之间"空了一段"时用（如"9小时"），不做四舍五入花活
+function gapLabel(ms) {
+  const min = Math.floor(Math.max(0, ms) / 60000);
+  if (min < 60) return `${min}分钟`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h}小时`;
+  return `${Math.floor(h / 24)}天`;
+}
+
 // 事件块场景召回：记忆书（故事线摘要）+ 事件块（时间/主题/目的/情绪背景），不再注入对话原文
 async function getEpisodeScene(episodeId, maxChars = 600) {
   if (!episodeId) return '';
@@ -8160,7 +8209,9 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
       console.warn('📭 召回 0 条：排除/历史去重后为空（历史覆盖率过高或召回候选本就少）| query=', q.slice(0, 30), '| 历史长度=', historyNorm.length);
       return '';
     }
-    // 20 轮锁定窗口：最近 20 轮消息覆盖时间内产生的记忆不召回（聊天记录可见，无需召回；防刷新/编辑复刻）
+    // 锁定窗口：最近 CHAT_CONTEXT_ROUNDS 轮消息覆盖时间内产生的记忆不召回
+    // （那段内容已经在上下文里，无需召回；防刷新/编辑复刻）。
+    // ⚠️ 必须和注入轮数一致，否则中间段两处都不覆盖（2026-12-09 从 20 改 12）。
     try {
       const { data: recentMsgs } = await supabase
         .from('messages')
@@ -8168,7 +8219,7 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
         .eq('session_id', 1)
         .eq('visible', true)
         .order('id', { ascending: false })
-        .limit(20);
+        .limit(CHAT_CONTEXT_ROUNDS * 2);
       if (recentMsgs && recentMsgs.length) {
         const windowStart = new Date(recentMsgs[recentMsgs.length - 1].created_at).getTime();
         if (isFinite(windowStart)) {
