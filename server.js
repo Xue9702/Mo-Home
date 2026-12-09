@@ -2971,14 +2971,20 @@ app.post('/api/chat', async (req, res) => {
 
     // 下面这些读取彼此不依赖，并行发起；原本逐个 await 串行，把七八次网络往返白白累加了。
     // Aevum v3.0：记忆海召回 → 记忆书场景 → 记忆心（我眼里的默/画像/承诺）→ 计划
+    // 每项单独计时：并行时总耗时=最慢那一项，必须知道是谁（雪 12/09 反馈回复慢）
+    const timedInj = async (name, p) => {
+      const t = Date.now();
+      try { return await p; }
+      finally { console.log(`⏱️ [inj] ${name} ${Date.now() - t}ms`); }
+    };
     const [memoryContext, toyManualContext, momentsContext, promptRes, weatherContext, moodSnapshot, stardewContext] = await Promise.all([
-      buildMemoryContext(text, { historyText }),
-      getToyManualContext(req.body.toyManual),
-      getMomentsContext(),
-      supabase.from('system_prompts').select('prompt_text').eq('id', 1).single(),
-      getWeatherContext(req.body.city || ''),
-      getMoodSnapshot().catch(() => null),
-      getStardewContext(req.body.stardewBrief)
+      timedInj('memory', buildMemoryContext(text, { historyText })),
+      timedInj('toy', getToyManualContext(req.body.toyManual)),
+      timedInj('moments', getMomentsContext()),
+      timedInj('prompt', supabase.from('system_prompts').select('prompt_text').eq('id', 1).single()),
+      timedInj('weather', getWeatherContext(req.body.city || '')),
+      timedInj('mood', getMoodSnapshot().catch(() => null)),
+      timedInj('stardew', getStardewContext(req.body.stardewBrief))
     ]);
     lap('注入准备完成（记忆/情绪/天气/待办等已并行拉取）');
     // 从数据库读取最新的 system prompt
@@ -9431,29 +9437,34 @@ async function getLedgerBrief() {
 
 async function buildMemoryContext(userText, opts = {}) {
   let ctx = '';
-  // 常驻系统背景最先注入（固定事实不参与召回竞争，永不被挤掉）
-  const sysCtx = await getSystemContext();
-  if (sysCtx) ctx += sysCtx;
-  const latestWake = await getLatestWakeContext();
-  if (latestWake) ctx += latestWake;
-  const recall = await recallAevumMemories(userText, opts.limit || 5, opts.excludeText || '', opts.historyText || '');
-  if (recall) ctx += recall;
-  const recentTimeline = await getRecentTimelineContext(3, 3);
-  if (recentTimeline) ctx += recentTimeline;
-  const moView = await getMoViewContext();
-  if (moView) ctx += moView;
-  const profile = await getProfileContext();
-  if (profile) ctx += profile;
-  const promises = await getPromisesContext();
-  if (promises) ctx += promises;
-  const plans = await getPlansContext();
-  if (plans) ctx += plans;
-  const todos = await getTodosContext();
-  if (todos) ctx += todos;
-  const xueState = await getXueStateContext();
-  if (xueState) ctx += xueState;
-  const ledgerBrief = await getLedgerBrief();
-  if (ledgerBrief) ctx += ledgerBrief;
+  // ⚠️ 性能关键：下面 11 项读取彼此独立，必须并行。
+  // 原来是逐个 await 串行——每次 Supabase 往返几百毫秒，叠加起来注入阶段要 10 秒，
+  // 而模型本身只要 3 秒，雪的"回复慢"有八成耗在这（2026-12-09 实测）。
+  const [sysCtx, latestWake, recall, recentTimeline, moView, profile, promises, plans, todos, xueState, ledgerBrief] = await Promise.all([
+    getSystemContext().catch(() => ''),
+    getLatestWakeContext().catch(() => ''),
+    recallAevumMemories(userText, opts.limit || 5, opts.excludeText || '', opts.historyText || '').catch(() => ''),
+    getRecentTimelineContext(3, 3).catch(() => ''),
+    getMoViewContext().catch(() => ''),
+    getProfileContext().catch(() => ''),
+    getPromisesContext().catch(() => ''),
+    getPlansContext().catch(() => ''),
+    getTodosContext().catch(() => ''),
+    getXueStateContext().catch(() => ''),
+    getLedgerBrief().catch(() => '')
+  ]);
+  // 按原顺序拼接（顺序影响 prompt 的可读性，但拼接本身不耗时）
+  ctx += sysCtx || '';
+  ctx += latestWake || '';
+  ctx += recall || '';
+  ctx += recentTimeline || '';
+  ctx += moView || '';
+  ctx += profile || '';
+  ctx += promises || '';
+  ctx += plans || '';
+  ctx += todos || '';
+  ctx += xueState || '';
+  ctx += ledgerBrief || '';
   // 方案 2：记忆自检（默当"记忆测试员"）——让默知道自己不知道，缺记忆时自然确认，不假装记得
   ctx += `\n\n【记忆自检】
 接收雪的输入后，先在内部判断：要给出准确、体贴、有依据的回复，我需要哪些背景信息？（她的日程安排、我们之前的约定、相关事件经过、她提过的偏好等）
