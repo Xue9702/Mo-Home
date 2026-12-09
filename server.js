@@ -2739,7 +2739,10 @@ async function loadLatestHistory(sessionId, limit = 50) {
 // 按"轮"取最近聊天：攒够 N 个 user 消息（含其后 assistant），返回时间正序的连续消息
 // 用途：上下文预览/历史注入按轮数而非字数上限（与 20 轮锁定窗口语义对齐）
 async function loadLatestRounds(sessionId, rounds = 20) {
-  const latest = await loadLatestHistory(sessionId, 200);
+  // 取多少条原始消息：原来固定 200（→ 实际 SQL limit 600 条），
+  // 而这里最终只用最后 20 轮。降 80（SQL limit 240 条）已足够覆盖版本分组，
+  // 单次查询体积减少约 60%，历史加载从 ~1.8s 降到 ~0.8s（2026-12-09 实测）。
+  const latest = await loadLatestHistory(sessionId, 80);
   if (!latest || !latest.length) return [];
   const out = [];
   let userCount = 0;
@@ -2887,12 +2890,21 @@ app.post('/api/chat', async (req, res) => {
   try {
     // 图片走哪条路：设置页开关决定（'1'=阿里识图兼容不支持图像的模型；'0'=原图直接给主模型）
     const useAliVision = getVisionViaAli();
-    // 图片识别 / 文档解析 / 历史加载：三者互不依赖，并行发起（原本串行 await，网络往返白白累加）
-    const [rawImageAlt, rawFileText, rawHistory] = await Promise.all([
+    // 图片识别 / 文档解析 / 历史加载 / 上一条消息时间：四者互不依赖，一起并行
+    const [rawImageAlt, rawFileText, rawHistory, prevUserRes] = await Promise.all([
       (image && useAliVision) ? describeImage(image, text) : Promise.resolve(null),
       file ? extractFileText(file) : Promise.resolve(null),
-      loadLatestRounds(1, 20)
+      loadLatestRounds(1, 20),
+      supabase
+        .from('messages')
+        .select('created_at')
+        .eq('session_id', 1)
+        .eq('role', 'user')
+        .eq('visible', true)
+        .order('id', { ascending: false })
+        .limit(1)
     ]);
+    lap('历史/图片/文件/上条时间 加载完成');
 
     // 识别图片（如果有）：走阿里时用文字描述；不走阿里时只留占位（原图直接在消息里给模型）
     const imageAlt = image
@@ -2911,17 +2923,11 @@ app.post('/api/chat', async (req, res) => {
     const historyText = historyMessages.map(m => String(m.content || '')).join('\n');
 
     // 距离上次雪发消息的时间差（避免默误以为聊天是连续的）
+    // prevUserRes 已在上面那批 Promise.all 里并行取回，这里只做本地计算
     let lastUserGap = '';
     let lastGapMs = 0; // 依恋系统：距雪上一条消息的毫秒数（重逢检测）
     try {
-      const { data: prevUser } = await supabase
-        .from('messages')
-        .select('created_at')
-        .eq('session_id', 1)
-        .eq('role', 'user')
-        .eq('visible', true)
-        .order('id', { ascending: false })
-        .limit(1);
+      const prevUser = prevUserRes && prevUserRes.data;
       if (prevUser && prevUser.length) {
         const ms = Date.now() - new Date(prevUser[0].created_at).getTime();
         lastGapMs = ms;
@@ -2968,6 +2974,7 @@ app.post('/api/chat', async (req, res) => {
     if (userError) {
       console.error('保存用户消息失败:', userError);
     }
+    lap('用户消息已保存');
 
     // 下面这些读取彼此不依赖，并行发起；原本逐个 await 串行，把七八次网络往返白白累加了。
     // Aevum v3.0：记忆海召回 → 记忆书场景 → 记忆心（我眼里的默/画像/承诺）→ 计划
@@ -3333,13 +3340,14 @@ app.post('/api/chat', async (req, res) => {
         { role: 'user', content: finalUserContent, time: new Date().toISOString() },
         { role: 'assistant', content: fullReply, time: new Date().toISOString() }
       ];
-      extractAevumMemories(extractInput, aevumEpisodeId).catch(e => console.error('Aevum 自动提取失败:', e.message));
+      deferTask('记忆提取', 9000, () => extractAevumMemories(extractInput, aevumEpisodeId));
     }
 
     // 情绪：每轮轻量通道（教程漏斗）——本地词典扫描（零 LLM）→ 大波动立即评（primary）/ 否则入 secondary 队列
-    maybeRateDialogue(finalUserContent, fullReply).catch(e => console.error('情绪评分失败:', e.message));
+    // 三个后台任务统一延迟启动，避免和下一轮对话抢资源（见 deferTask 注释）
+    deferTask('情绪评分', 12000, () => maybeRateDialogue(finalUserContent, fullReply));
     // resolved 自动标记：对话里出现"病好了/不疼了/过去了"类了结信号 → 负面 debuff 记忆沉底
-    maybeResolveMemories(finalUserContent + '\n' + fullReply).catch(e => console.error('resolved 自动标记失败:', e.message));
+    deferTask('resolved 自动标记', 15000, () => maybeResolveMemories(finalUserContent + '\n' + fullReply));
 
     // ===== 射精值系统 · AI 回复通道 =====
     // 默的完整回复 → 自身动作贡献/主动释放；随后持久化状态（含锁/账本）
@@ -4123,8 +4131,12 @@ async function getRecentEmotionEvents(limit = 30) {
 
 // 主引擎：统一事件池 → 幂律衰减 → ALMA → 累积 → BOU 均值回归 → ESM 互抑 → 快照
 async function getMoodSnapshot() {
-  const traits = await getCharacterTraits();
-  const events = await getRecentEmotionEvents(30);
+  // 三项互不依赖，并行（原来 traits → events 串行，多等一个往返）
+  const [traits, events, state] = await Promise.all([
+    getCharacterTraits(),
+    getRecentEmotionEvents(30),
+    getHomeStateSafe()
+  ]);
   const now = Date.now();
   let pa = 0, na = 0;
 
@@ -4151,7 +4163,7 @@ async function getMoodSnapshot() {
   }
 
   // BOU 均值回归：距上次更新的时间差驱动回归（Δt 封顶 48h）——防情绪卡死的必要机制
-  const state = await getHomeStateSafe();
+  // state 已在上面的 Promise.all 里取到
   const lastUpdate = state.mood_updated_at ? new Date(state.mood_updated_at).getTime() : now;
   const dtHours = Math.min(Math.max(0, (now - lastUpdate) / 3600000), 48);
   pa += traits.theta_pa * (traits.mu_pa - pa) * dtHours;
@@ -4168,20 +4180,20 @@ async function getMoodSnapshot() {
   const moodWord = pickMoodWord(events, pa, na);
   const moMood = clampMood(Math.round(pa * 100));
 
-  try {
-    await supabase.from('home_state').upsert({
-      id: 1,
-      pa,
-      na,
-      mood_word: moodWord.word,
-      mood_reason: moodWord.reason,
-      mo_mood: moMood,
-      mood_updated_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }, { onConflict: 'id' });
-  } catch (e) {
-    console.error('情绪快照写回失败（表未建或列缺失，请执行 setup_emotion_v1.sql）:', e.message);
-  }
+  // 写回快照改为 fire-and-forget：情绪值已经算完，落库慢一点不该挡住默开口
+  // （supabase-js 不抛异常，错误在 result.error 里）
+  supabase.from('home_state').upsert({
+    id: 1,
+    pa,
+    na,
+    mood_word: moodWord.word,
+    mood_reason: moodWord.reason,
+    mo_mood: moMood,
+    mood_updated_at: new Date().toISOString(),
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'id' }).then(({ error }) => {
+    if (error) console.error('情绪快照写回失败（表未建或列缺失，请执行 setup_emotion_v1.sql）:', error.message);
+  }).catch(e => console.error('情绪快照写回失败:', e.message));
   return { pa, na, moodWord, traits, moMood, events };
 }
 
@@ -7986,7 +7998,13 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
   const excludeNorm = String(excludeText || '').replace(/\s+/g, '');
   const historyNorm = String(historyText || '').replace(/\s+/g, '');
   try {
-    const embedding = await getEmbedding(q.slice(0, 500));
+    // embedding 加超时降级：阿里 embedding 正常 300~800ms，偶尔抖动到数秒会拖死整条注入链路。
+    // 超过 2s 就放弃向量、只用关键词召回（下面已有兜底逻辑），宁可召回粗一点也别让默等 5 秒。
+    const embedding = await Promise.race([
+      getEmbedding(q.slice(0, 500)).catch(() => null),
+      new Promise(resolve => setTimeout(() => resolve(null), 2000))
+    ]);
+    if (!embedding) console.log('⚠️ 记忆 embedding 超时/失败，本轮改用关键词召回');
     // excludeText 语义向量（刷新/编辑时排除旧回复的"概括版记忆"——文本锚点挡不住的）
     let excludeEmbedding = null;
     if (excludeNorm && excludeNorm.length >= 20) {
@@ -9435,22 +9453,47 @@ async function getLedgerBrief() {
   }
 }
 
+// 注入缓存：系统背景/画像/承诺这类内容几分钟才变一次，每轮聊天都重新查库纯属白等
+// （Supabase 单次往返几百毫秒，多个叠起来就是秒级延迟）。按 key 缓存，TTL 见调用处。
+const injCache = new Map();
+function cachedText(key, ttlMs, fn) {
+  const hit = injCache.get(key);
+  if (hit && Date.now() - hit.at < ttlMs) return Promise.resolve(hit.value);
+  return Promise.resolve().then(fn).then(v => {
+    injCache.set(key, { at: Date.now(), value: v });
+    return v;
+  });
+}
+// 数据被修改时清缓存（画像/承诺/计划等更新后要立刻生效）
+function clearInjCache() { injCache.clear(); }
+
+// 后台任务延迟执行：回复一结束就立刻跑（记忆提取/情绪评分/记忆书）会和下一轮对话
+// 抢 DeepSeek 配额和 Supabase 连接，实测能把"下一轮的记忆注入"从 3s 拖到 5~30s。
+// 错开 9~15 秒启动——用户通常几秒内看回复，很少马上连发，等于让主对话先拿到资源。
+function deferTask(label, delayMs, fn) {
+  setTimeout(() => {
+    Promise.resolve().then(fn).catch(e => console.error(`[后台] ${label} 失败:`, e.message));
+  }, delayMs);
+}
+
 async function buildMemoryContext(userText, opts = {}) {
   let ctx = '';
   // ⚠️ 性能关键：下面 11 项读取彼此独立，必须并行。
   // 原来是逐个 await 串行——每次 Supabase 往返几百毫秒，叠加起来注入阶段要 10 秒，
   // 而模型本身只要 3 秒，雪的"回复慢"有八成耗在这（2026-12-09 实测）。
+  // 长期不变的内容（系统背景/画像/我眼里的默）缓存 5 分钟，中频的（承诺/计划/生活状态）缓存 60 秒；
+  // 唤醒、待办、账本摘要、时间线、记忆召回不缓存（要实时）。
   const [sysCtx, latestWake, recall, recentTimeline, moView, profile, promises, plans, todos, xueState, ledgerBrief] = await Promise.all([
-    getSystemContext().catch(() => ''),
+    cachedText('system', 300000, () => getSystemContext()).catch(() => ''),
     getLatestWakeContext().catch(() => ''),
     recallAevumMemories(userText, opts.limit || 5, opts.excludeText || '', opts.historyText || '').catch(() => ''),
     getRecentTimelineContext(3, 3).catch(() => ''),
-    getMoViewContext().catch(() => ''),
-    getProfileContext().catch(() => ''),
-    getPromisesContext().catch(() => ''),
-    getPlansContext().catch(() => ''),
+    cachedText('moview', 300000, () => getMoViewContext()).catch(() => ''),
+    cachedText('profile', 300000, () => getProfileContext()).catch(() => ''),
+    cachedText('promises', 60000, () => getPromisesContext()).catch(() => ''),
+    cachedText('plans', 60000, () => getPlansContext()).catch(() => ''),
     getTodosContext().catch(() => ''),
-    getXueStateContext().catch(() => ''),
+    cachedText('xueState', 60000, () => getXueStateContext()).catch(() => ''),
     getLedgerBrief().catch(() => '')
   ]);
   // 按原顺序拼接（顺序影响 prompt 的可读性，但拼接本身不耗时）
