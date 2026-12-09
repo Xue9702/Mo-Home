@@ -8043,6 +8043,22 @@ async function runRecallPhase({ chatMessages, systemPrompt, sendSSE, recallResul
   return { reply: second.fullReply, thinking: second.fullThinking };
 }
 
+// RRF（Reciprocal Rank Fusion）：把多路召回的"排名"公平融合。
+// 为什么需要：向量路有 cos 相似度、关键词路只有"命中/不命中"，两者分数不可比；
+// 原来直接相加（关键词 _sim=0）会让关键词路系统性劣势。RRF 只比排名：
+//   score(d) = Σ 1/(k + rank_i)，k=60 是常用取值。
+// 参考 Resurface（Agent Memory Leaderboard Cycle 2 · 文本记忆 · 开源第一）。
+function rrfFuse(rankedLists, k = 60) {
+  const scores = new Map();
+  for (const list of (rankedLists || [])) {
+    (list || []).forEach((id, idx) => {
+      const key = String(id);
+      scores.set(key, (scores.get(key) || 0) + 1 / (k + idx + 1));
+    });
+  }
+  return scores;
+}
+
 // 召回：向量相似度取活跃记忆；向量不可用时退回关键词匹配
 async function recallAevumMemories(text, limit = 5, excludeText = '', historyText = '') {
   const q = String(text || '').trim();
@@ -8176,6 +8192,16 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
     }
     // v3.1 混合打分：0.5×相似度 + 0.25×(重要度/10) + 0.15×情绪强度 + 0.15×记忆衰减 + 频率小权重
     // 记忆衰减（decay）替代原 0.1×时间衰减：decay 是时间+使用+情绪+resolved 的超集
+    // 双路排名 → RRF 融合（原来关键词路 _sim 恒为 0，在 0.5 权重下永远打不过向量路）
+    const kwHitCount = (row) => keywords.reduce((n, kw) => n + (String(row.content || '').includes(kw) ? 1 : 0), 0);
+    const vecRank = vecRes.rows.map(r => r.id);
+    const kwRank = kwRes.rows.slice()
+      .sort((a, b) => kwHitCount(b) - kwHitCount(a))
+      .map(r => r.id);
+    const rrfScores = rrfFuse([vecRank, kwRank], 60);
+    // 归一化基准：两路都排第一时的 RRF 分（只有一路时按一路算，避免单路时分数整体偏低）
+    const activeLanes = [vecRank, kwRank].filter(l => l && l.length).length || 1;
+    const rrfMax = activeLanes / 61;
     const nowMs = Date.now();
     // 人物/谓词索引加分：查询里提到的人/动作，命中对应索引的记忆优先召回
     const peopleIdx = await getIndexConfig('people');
@@ -8207,8 +8233,8 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
           0.05 * qPreds.filter(p => mPreds.includes(p)).length
         );
       }
-      const score = 0.5 * (m._sim || 0)
-        + 0.25 * ((m.importance || 0) / 10)
+      const score = 0.45 * Math.min(1, (rrfScores.get(String(m.id)) || 0) / rrfMax)
+        + 0.20 * ((m.importance || 0) / 10)
         + 0.15 * emoIntensity
         + 0.15 * Math.min(1, decayF)
         + recencyBonus
