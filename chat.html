@@ -6712,13 +6712,24 @@
       async function resumeAfterBackground() {
         // 用 pendingReply 判断，不用 streamActive：切后台时 finally 已把 streamActive 置 false
         if (!pendingReply && !isLoading) return; // 没有在等的回复，不需要补拉
+        // ⚠️ 流还活着（isLoading=true）时不要动它：
+        // App 切后台往往只是 WebView 挂起，SSE 连接并没断，切回后会自动继续推。
+        // 以前这里无条件往下走，2 秒后把"无 message-id 的 assistant 气泡"全删了——
+        // 正好把还在显示思考的流式气泡一起删掉，于是"思考刚出来就消失"（雪 12/10 抓到）。
+        // 只有卡超过 90 秒（视为挂死）才强制补拉。
+        if (isLoading) {
+          if (!pendingReply || Date.now() - pendingReply.at < 90000) return;
+          console.warn('流超过 90 秒未结束，视为挂死，强制补拉');
+        }
         // 若流式气泡还在且 SSE 可能恢复：先等 2s 看它是否自己继续；仍无进展才补拉
         await new Promise(r => setTimeout(r, 2000));
         if (document.hidden) return;
         // 清理所有"无 message-id 的 assistant 残留气泡"（done 未到的中断遗留）：
-        // 它们会在补拉时与正式消息重复，先清掉
+        // 它们会在补拉时与正式消息重复，先清掉。排除正在使用的流式气泡。
         document.querySelectorAll('.message.assistant:not([data-message-id])').forEach(m => {
-          if (m.parentNode && m.id !== 'livePreviewMsg') m.remove();
+          if (!m.parentNode) return;
+          if (m.id === 'livePreviewMsg' || m.id === 'streaming-message') return;
+          m.remove();
         });
         // 补拉基准 = 发送那一刻的最后消息 id（固定），而不是实时取——实时取可能因中途渲染偏大/偏小导致漏拉或重复
         const afterId = (pendingReply && pendingReply.afterId) || lastShownMsgId || currentShownMsgId();
