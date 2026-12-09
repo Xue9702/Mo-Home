@@ -5678,6 +5678,9 @@
       // ⚠️ 不能用 streamActive 判断要不要补拉——切后台时 SSE 断开会让 finally 把它置回 false，
       // 于是切回前台时补拉逻辑直接 return，默的回复就"消失"了（雪反复遇到，2026-12-10 修）。
       let pendingReply = null;
+      // 最近一次收到 SSE 数据的时间。切回前台时用来区分"流还活着"和"流半死"：
+      // isLoading 且刚有数据 → 别打扰它；isLoading 但 3 秒没数据 → 视为挂起，走补拉。
+      let lastChunkAt = 0;
       // 登录口令只由服务器校验（POST /api/auth-check），前端不再保存任何密码。
       // 早先这里硬编码过一个明文密码常量——等于把密码印在公开页面上
       // （任何人 F12 或 curl chat.html 就能看到），2026-12-05 已彻底删除。
@@ -6716,10 +6719,12 @@
         // App 切后台往往只是 WebView 挂起，SSE 连接并没断，切回后会自动继续推。
         // 以前这里无条件往下走，2 秒后把"无 message-id 的 assistant 气泡"全删了——
         // 正好把还在显示思考的流式气泡一起删掉，于是"思考刚出来就消失"（雪 12/10 抓到）。
-        // 只有卡超过 90 秒（视为挂死）才强制补拉。
+        // 判断"活着"要看**最近 3 秒有没有数据**：isLoading 只代表"请求还没结束"，
+        // 流被挂起后它会一直是 true，光看它会把半死的流当成活的、永远不补拉。
         if (isLoading) {
-          if (!pendingReply || Date.now() - pendingReply.at < 90000) return;
-          console.warn('流超过 90 秒未结束，视为挂死，强制补拉');
+          const idleMs = Date.now() - (lastChunkAt || 0);
+          if (idleMs < 3000) return; // 真在推进，别打扰
+          console.warn(`流已 ${Math.round(idleMs / 1000)} 秒没数据，视为挂起，转补拉`);
         }
         // 若流式气泡还在且 SSE 可能恢复：先等 2s 看它是否自己继续；仍无进展才补拉
         await new Promise(r => setTimeout(r, 2000));
@@ -7210,6 +7215,17 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ message: text, image: sentImage, file: sentFile, city: localStorage.getItem('moWeatherCity') || '', toyManual: toyManualOn(), stardewBrief: farmBrief() })
           });
+          if (response.status === 409) {
+            // 服务端判定这是 30 秒内重复发送（切后台恢复时可能重发）：
+            // 不报错，直接补拉第一次的回复，别让用户以为"没发出去"
+            pendingReply = null;
+            isLoading = false; streamActive = false;
+            try {
+              const news = await fetchNewMessages(lastShownMsgId || currentShownMsgId() || 0);
+              for (const m of news) renderFetchedMessage(m);
+            } catch (e) { /* 补拉失败忽略 */ }
+            return;
+          }
           if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
           const reader = response.body.getReader();
@@ -7219,6 +7235,7 @@
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
+            lastChunkAt = Date.now(); // 流是否真的在推进（切回前台时判断"活着还是半死"）
             buffer += decoder.decode(value, { stream: true });
             const lines = buffer.split('\n');
             buffer = lines.pop() || '';

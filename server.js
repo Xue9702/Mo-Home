@@ -417,7 +417,9 @@ function buildSystemParts(basePrompt, memoryContext = '', momentsContext = '', w
 - 想翻开时调用工具 mozha_read，系统会把默札交给你，请自然地接着回应
 - 标签 [MOZHA_WRITE]/[MOZHA_READ] 仅作备用；不要为了写而写，只在真心想留时落笔`
     : '';
-  const timeLine = `[当前时间：${timeInfo.timeString}，${timeInfo.weekday}]（系统提供，请以此为准）${gapText ? `\n[距离雪上次发消息已过去：${gapText}]` : ''}\n[时段提醒：${timeWindowHint(timeInfo.hour)}]`;
+  // 〔时间〕是系统给历史消息加的标注（帮你感知间隔），不是对话内容：
+  // 明确告诉默"不要模仿"，否则他会把自己的回复也写成 "[刚刚] ……"（雪 12/10 抓到）
+  const timeLine = `[当前时间：${timeInfo.timeString}，${timeInfo.weekday}]（系统提供，请以此为准）${gapText ? `\n[距离雪上次发消息已过去：${gapText}]` : ''}\n[时段提醒：${timeWindowHint(timeInfo.hour)}]\n[历史消息开头的〔时间〕是系统自动标注的，只用于让你感知间隔；回复时绝对不要写这类时间标签]`;
   return {
     timeLine,
     persona: cleanedPrompt,
@@ -2918,6 +2920,30 @@ app.post('/api/chat', async (req, res) => {
     return res.status(400).json({ error: '消息不能为空' });
   }
 
+  // 防重复发送：App 切后台/切回时，前端可能把同一条消息再发一遍（雪 12/10 抓到，
+  // 数据库里出现两条一模一样的 user 消息，默就把同一句话回了两遍）。
+  // 规则：30 秒内、内容完全相同且超过 6 个字的，视为重复，直接返回 409 让前端去补拉。
+  if (text && text.length > 6 && !image && !file) {
+    try {
+      const { data: recentUsers } = await supabase
+        .from('messages')
+        .select('id, content, created_at')
+        .eq('session_id', 1)
+        .eq('role', 'user')
+        .eq('visible', true)
+        .order('id', { ascending: false })
+        .limit(3);
+      const dup = (recentUsers || []).find(m =>
+        String(m.content || '').trim() === text &&
+        Date.now() - new Date(m.created_at).getTime() < 30000
+      );
+      if (dup) {
+        console.warn('🚫 30 秒内重复消息，已忽略:', text.slice(0, 30));
+        return res.status(409).json({ error: 'duplicate', message: '这条刚刚发过了' });
+      }
+    } catch (e) { /* 查重失败不拦，宁可多发也不要卡死 */ }
+  }
+
   if (!process.env.DEEPSEEK_API_KEY) {
     return res.status(500).json({ error: 'DeepSeek API Key 未配置' });
   }
@@ -2988,7 +3014,9 @@ app.post('/api/chat', async (req, res) => {
         }
         historyMessages.push({
           role: msg.role,
-          content: (label ? `[${label}] ` : '') + trimContextMessage(msg.content)
+          // 用〔〕包时间：看起来明显是"系统标注"而不是对话内容，降低默模仿的可能性
+          // （雪 12/10 反馈：默把自己回复也加上 [刚刚]/[4分钟前] 前缀）
+          content: (label ? `〔${label}〕 ` : '') + trimContextMessage(msg.content)
         });
         if (at) prevAt = at;
       }
