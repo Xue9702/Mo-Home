@@ -2910,38 +2910,56 @@ async function describeImage(imageDataUrl, userText = '') {
 }
 
 // ------------------ 对话接口（流式响应） ------------------
+// 幂等键缓存：前端每条消息带一个 clientMsgId，同一 id 只处理一次。
+// 为什么需要：App 切后台/移动网络切换时，WebView 网络栈会把"已发出但没收到响应"的
+// POST 重发一次，服务端就会看到两条一模一样的消息（雪 12/10 抓到，她确认只发了一次）。
+// 这跟"用户真的连说两遍同样的话"是两回事，所以按 id 去重，不按内容。
+const seenClientMsgIds = new Map();
 app.post('/api/chat', async (req, res) => {
   const T0 = Date.now();
   const lap = (label) => console.log(`⏱️ [chat] ${label} +${Date.now() - T0}ms`);
   const { message, image, file } = req.body;
   const text = (message || '').trim();
+  const clientMsgId = String(req.body?.clientMsgId || '').trim();
 
   if (!text && !image && !file) {
     return res.status(400).json({ error: '消息不能为空' });
   }
 
-  // 防重复发送：App 切后台/切回时，前端可能把同一条消息再发一遍（雪 12/10 抓到，
-  // 数据库里出现两条一模一样的 user 消息，默就把同一句话回了两遍）。
-  // 规则：30 秒内、内容完全相同且超过 6 个字的，视为重复，直接返回 409 让前端去补拉。
-  if (text && text.length > 6 && !image && !file) {
-    try {
-      const { data: recentUsers } = await supabase
-        .from('messages')
-        .select('id, content, created_at')
-        .eq('session_id', 1)
-        .eq('role', 'user')
-        .eq('visible', true)
-        .order('id', { ascending: false })
-        .limit(3);
-      const dup = (recentUsers || []).find(m =>
-        String(m.content || '').trim() === text &&
-        Date.now() - new Date(m.created_at).getTime() < 30000
-      );
-      if (dup) {
-        console.warn('🚫 30 秒内重复消息，已忽略:', text.slice(0, 30));
+  // 防重复（按幂等键）：同一 clientMsgId 5 分钟内只处理一次。
+  // 旧客户端没带 id 时，退回到"30 秒内内容相同"的保守判断。
+  {
+    const nowDedup = Date.now();
+    if (clientMsgId) {
+      const last = seenClientMsgIds.get(clientMsgId);
+      if (last && nowDedup - last < 5 * 60 * 1000) {
+        console.warn('🚫 重复请求（同一 clientMsgId），已忽略:', clientMsgId, '|', text.slice(0, 20));
         return res.status(409).json({ error: 'duplicate', message: '这条刚刚发过了' });
       }
-    } catch (e) { /* 查重失败不拦，宁可多发也不要卡死 */ }
+      seenClientMsgIds.set(clientMsgId, nowDedup);
+      if (seenClientMsgIds.size > 500) {
+        for (const [k, v] of seenClientMsgIds) { if (nowDedup - v > 5 * 60 * 1000) seenClientMsgIds.delete(k); }
+      }
+    } else if (text && text.length > 6 && !image && !file) {
+      try {
+        const { data: recentUsers } = await supabase
+          .from('messages')
+          .select('id, content, created_at')
+          .eq('session_id', 1)
+          .eq('role', 'user')
+          .eq('visible', true)
+          .order('id', { ascending: false })
+          .limit(3);
+        const dup = (recentUsers || []).find(m =>
+          String(m.content || '').trim() === text &&
+          nowDedup - new Date(m.created_at).getTime() < 30000
+        );
+        if (dup) {
+          console.warn('🚫 30 秒内重复消息（无幂等键），已忽略:', text.slice(0, 30));
+          return res.status(409).json({ error: 'duplicate', message: '这条刚刚发过了' });
+        }
+      } catch (e) { /* 查重失败不拦，宁可多发也不要卡死 */ }
+    }
   }
 
   if (!process.env.DEEPSEEK_API_KEY) {

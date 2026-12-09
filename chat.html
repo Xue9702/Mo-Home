@@ -7171,6 +7171,12 @@
 
       async function sendMessage() {
         const text = userInput.value.trim(); if ((!text && !pendingImage && !pendingFile) || isLoading) return;
+        // 幂等键：这条消息唯一 id。切后台/网络切换时 WebView 可能把没收到响应的 POST
+        // 自动重发一次，服务端靠这个 id 去重（同一 id 只处理一次），不会误伤"真的连说两遍"。
+        const clientMsgId = (() => {
+          try { if (window.crypto && crypto.randomUUID) return crypto.randomUUID(); } catch (e) { /* 旧 WebView */ }
+          return 'cm-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+        })();
         userInput.value = ''; userInput.style.height = 'auto';
         addMessage('user', text, null, formatTime(), null, false, pendingImage || null, pendingFile ? pendingFile.name : null);
         const pendingUserMsg = messageList.lastElementChild;
@@ -7213,7 +7219,7 @@
           const response = await fetch('/api/chat', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ message: text, image: sentImage, file: sentFile, city: localStorage.getItem('moWeatherCity') || '', toyManual: toyManualOn(), stardewBrief: farmBrief() })
+            body: JSON.stringify({ message: text, image: sentImage, file: sentFile, clientMsgId, city: localStorage.getItem('moWeatherCity') || '', toyManual: toyManualOn(), stardewBrief: farmBrief() })
           });
           if (response.status === 409) {
             // 服务端判定这是 30 秒内重复发送（切后台恢复时可能重发）：
