@@ -1103,8 +1103,16 @@ async function executeSideEffectTools(toolCalls, sendSSE) {
       await saveToolEvent('📓 你翻开了默札', sendSSE);
     } else if (name === 'set_reminder') {
       const remindAtRaw = String(args.remind_at || '').trim();
-      const content = String(args.content || '').trim();
+      // 内容校验：模型偶尔会把 content 传成单个标点（雪 12/12 那次存成了"！"），
+      // 到点弹出的通知只有一个感叹号，等于没提醒。少于 2 个实词就退回通用文案。
+      let content = String(args.content || '').trim();
+      if (content.replace(/[\s！!。.，,～~？?、；;：:…]+/g, '').length < 2) {
+        console.warn('⚠️ set_reminder 内容过短，改用默认文案 | 原始:', JSON.stringify(content));
+        content = '默的提醒';
+      }
       const parsed = parseRemindAt(remindAtRaw);
+      // 诊断：把模型传来的原始参数打出来，闹钟"设了却没入库"时能直接看出是参数问题
+      console.log('⏰ set_reminder 参数:', JSON.stringify({ remind_at: remindAtRaw, content: String(args.content || '') }), '| parsed=', parsed ? parsed.toISOString() : 'null');
       if (content && parsed) {
         const { error } = await supabase.from('reminders').insert({
           content,
@@ -1122,7 +1130,7 @@ async function executeSideEffectTools(toolCalls, sendSSE) {
           await saveToolEvent(`⏰ 你设置了闹钟：「${content.slice(0, 30)}」（${t}）`, sendSSE);
         }
       } else {
-        console.warn('⚠️ set_reminder 参数无效:', remindAtRaw, content);
+        console.warn('⚠️ set_reminder 参数无效，未创建:', remindAtRaw, '| content=', JSON.stringify(content));
       }
     } else if (name === 'todo_add') {
       const content = String(args.content || '').trim();
