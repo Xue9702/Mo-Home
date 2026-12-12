@@ -773,10 +773,15 @@ async function saveToolEvent(text, sendSSE) {
   if (!text) return;
   try { if (sendSSE) sendSSE({ toolEvent: text }); } catch (e) { /* 前端不在线时忽略 */ }
   try {
+    // ⚠️ 工具事件用**独立的 role** 存，不再靠 content 前缀区分。
+    // 原因（雪 12/12）：以前存成 "assistant + \u2063【工具事件】…"，模型从历史里
+    // 学会了这个模式（连不可见字符都照抄），于是他自己在正文里写
+    // "⁣【工具事件】⏰ 你设置了闹钟…"，前端就把它渲染成真的系统事件——其实没有调用工具。
+    // role 由服务端写死，模型只能输出 content，伪造不了。
     await supabase.from('messages').insert({
       session_id: 1,
-      role: 'assistant',
-      content: `${TOOL_EVENT_MARK}【工具事件】${String(text).slice(0, 120)}`,
+      role: 'tool',
+      content: String(text).slice(0, 160),
       visible: true
     });
   } catch (e) {
@@ -3093,11 +3098,22 @@ app.post('/api/chat', async (req, res) => {
         // 默在思考里说"第二段被截断了"——上一轮自己说的话都看不全。
         const fromEnd = histN - idx; // 1 = 最后一条
         const maxLen = fromEnd <= 8 ? 2500 : 800;
+        // 工具事件两种形态都要处理：
+        // ① 新格式 role='tool_event'（服务端写死，模型伪造不了）
+        // ② 旧格式 role='assistant' + 开头 \u2063【工具事件】（历史遗留）
+        // 统一映射成 assistant（DeepSeek 不认 tool_event 这个 role），并加〔系统事件〕前缀，
+        // 让默知道这是系统记录、不是他自己说的话——减少他模仿写这种事件。
+        const rawContent = String(msg.content || '');
+        const isToolEvt = msg.role === 'tool'
+          || (msg.role === 'assistant' && rawContent.startsWith('\u2063【工具事件】'));
+        const bodyText = isToolEvt
+          ? `〔系统事件〕${msg.role === 'tool' ? rawContent : rawContent.slice(7)}`
+          : trimContextMessage(msg.content, maxLen);
         historyMessages.push({
-          role: msg.role,
+          role: isToolEvt ? 'assistant' : msg.role,
           // 用〔〕包时间：看起来明显是"系统标注"而不是对话内容，降低默模仿的可能性
           // （雪 12/10 反馈：默把自己回复也加上 [刚刚]/[4分钟前] 前缀）
-          content: (label ? `〔${label}〕 ` : '') + trimContextMessage(msg.content, maxLen)
+          content: (label ? `〔${label}〕 ` : '') + bodyText
         });
         if (at) prevAt = at;
       });
