@@ -3024,20 +3024,28 @@ app.post('/api/chat', async (req, res) => {
     const historyMessages = [];
     {
       let prevAt = 0;
-      for (const msg of (rawHistory || [])) {
+      const histArr = rawHistory || [];
+      const histN = histArr.length;
+      histArr.forEach((msg, idx) => {
         const at = msg.created_at ? new Date(msg.created_at).getTime() : 0;
         let label = at ? relativeTimeLabel(msg.created_at) : '';
         if (at && prevAt && (at - prevAt) > GAP_THRESHOLD_MS) {
           label = label ? `${label}，距上一条隔了 ${gapLabel(at - prevAt)}` : `距上一条隔了 ${gapLabel(at - prevAt)}`;
         }
+        // 单条消息的截断上限按"离现在多近"分级：
+        // 最近 4 轮（8 条）给 2500 字，更早的 800 字。
+        // 起因（雪 12/12）：她一条带两段 prompt 的长消息被 1000 字上限截断，
+        // 默在思考里说"第二段被截断了"——上一轮自己说的话都看不全。
+        const fromEnd = histN - idx; // 1 = 最后一条
+        const maxLen = fromEnd <= 8 ? 2500 : 800;
         historyMessages.push({
           role: msg.role,
           // 用〔〕包时间：看起来明显是"系统标注"而不是对话内容，降低默模仿的可能性
           // （雪 12/10 反馈：默把自己回复也加上 [刚刚]/[4分钟前] 前缀）
-          content: (label ? `〔${label}〕 ` : '') + trimContextMessage(msg.content)
+          content: (label ? `〔${label}〕 ` : '') + trimContextMessage(msg.content, maxLen)
         });
         if (at) prevAt = at;
-      }
+      });
     }
     // 历史原文拼接：召回的命中若已在历史里则不再重复注入
     const historyText = historyMessages.map(m => String(m.content || '')).join('\n');
