@@ -7755,15 +7755,33 @@
 
       // 轮询未读通知（页面打开时兜底；已推送过的带 push_sent 标记不再重复弹）
       async function pollNotifications() {
-        if (!('Notification' in window) || Notification.permission !== 'granted') return;
+        // App（Capacitor WebView）里没有 window.Notification，必须走原生 LocalNotifications；
+        // 网页模式才用 Web Notification。以前这里无条件检查 Notification API，
+        // 导致 App 内的轮询通知永远直接 return、从来没弹过（雪 12/12 抓到）。
+        const inApp = isCapacitorApp();
+        if (!inApp && (!('Notification' in window) || Notification.permission !== 'granted')) return;
         try {
           const res = await fetch('/api/notifications');
           const data = await res.json();
           const items = (data.items || []).filter(i => !i.push_sent);
           if (!items.length) return;
+          let L = null;
+          if (inApp) {
+            try { await loadCapacitorPlugins(); } catch (e) { /* 忽略 */ }
+            L = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.LocalNotifications;
+          }
           for (const item of items) {
             try {
-              new Notification(item.title || '默', { body: item.body || '', tag: 'mo-' + item.id, icon: '/icon-192.png' });
+              if (inApp && L) {
+                await L.localNotification({
+                  id: (Number(item.id) % 2000000000) + 1,
+                  title: item.title || '默',
+                  body: String(item.body || '').slice(0, 200),
+                  extra: { notificationId: item.id }
+                });
+              } else if (!inApp) {
+                new Notification(item.title || '默', { body: item.body || '', tag: 'mo-' + item.id, icon: '/icon-192.png' });
+              }
             } catch (e) { /* 单条失败不影响 */ }
           }
           await fetch('/api/notifications/read', {
@@ -7840,6 +7858,9 @@
         }
       }
       window.syncLocalReminders = syncLocalReminders;
+      // 定期把服务端新设的闹钟同步成手机本地通知（原来只在登录时同步一次，
+      // 登录之后新设的闹钟本地没有排程 → 到点收不到，雪 12/12 踩到）。
+      setInterval(() => { syncLocalReminders().catch(() => { }); }, 60000);
 
       // ---------- FCM 推送注册（APK 后台也能收到默的消息/闹钟） ----------
       let fcmRegistered = false;
