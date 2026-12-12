@@ -70,6 +70,7 @@ if (PUSH_ENABLED) webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID
 // ================== FCM 推送（APK 关闭也能收到） ==================
 // Render 环境变量：FIREBASE_SERVICE_ACCOUNT_B64（服务账号 JSON 的 base64，单行）或 FIREBASE_SERVICE_ACCOUNT（JSON 原文）
 let firebaseAdmin = null;
+let firebaseMessaging = null; // firebase-admin v14 没有 admin.messaging()，要用子模块的 getMessaging()
 let FCM_ENABLED = false;
 try {
   const fbAdmin = require('firebase-admin');
@@ -87,10 +88,15 @@ try {
       if (typeof certFn !== 'function') {
         console.warn('⚠️ firebase-admin 未暴露 cert 方法，跳过 FCM（版本兼容问题）');
       } else {
-        fbAdmin.initializeApp({ credential: certFn(parsedKey) });
+        const app = fbAdmin.initializeApp({ credential: certFn(parsedKey) });
+        // v14 起 admin.messaging() 已移除（调用会报 "firebaseAdmin.messaging is not a function"），
+        // 必须从 firebase-admin/messaging 子模块拿 getMessaging(app)。
+        const msgMod = require('firebase-admin/messaging');
+        firebaseMessaging = typeof msgMod.getMessaging === 'function' ? msgMod.getMessaging(app) : null;
         firebaseAdmin = fbAdmin;
-        FCM_ENABLED = true;
-        console.log('🔥 Firebase/FCM 已启用（project:', parsedKey.project_id, '）');
+        FCM_ENABLED = !!firebaseMessaging;
+        if (!firebaseMessaging) console.warn('⚠️ firebase-admin 未提供 getMessaging，FCM 不可用');
+        else console.log('🔥 Firebase/FCM 已启用（project:', parsedKey.project_id, '）');
       }
     }
   }
@@ -194,7 +200,11 @@ const API_CACHE_TTL = {
 };
 app.use('/api', (req, res, next) => {
   if (req.method !== 'GET') return next();
-  const ttl = API_CACHE_TTL[req.path];
+  // ⚠️ 在 app.use('/api', ...) 里 req.path 是**相对路径**（/aevum/stats），
+  // 而 TTL 表按全路径写（/api/aevum/stats）——以前直接拿 req.path 匹配，
+  // 缓存从来没命中过（雪 12/12 反馈"和之前没区别"）。用 originalUrl 去掉 query 更稳。
+  const fullPath = String(req.originalUrl || '').split('?')[0];
+  const ttl = API_CACHE_TTL[fullPath];
   if (!ttl) return next();
   const key = req.originalUrl;
   const hit = apiGetCache.get(key);
@@ -7121,11 +7131,14 @@ async function getFcmTokens() {
 }
 
 async function sendFcmPush(title, body) {
-  if (!FCM_ENABLED || !firebaseAdmin) return 0;
+  if (!FCM_ENABLED || !firebaseMessaging) {
+    if (!FCM_ENABLED) console.warn('FCM 未启用，跳过推送');
+    return 0;
+  }
   try {
     const tokens = await getFcmTokens();
     if (!tokens.length) return 0;
-    const result = await firebaseAdmin.messaging().sendEachForMulticast({
+    const result = await firebaseMessaging.sendEachForMulticast({
       tokens,
       notification: {
         title: String(title || '默').slice(0, 60),
