@@ -172,6 +172,43 @@ app.use('/api', (req, res, next) => {
   console.warn('🚫 [auth] 拒绝未授权请求:', req.method, req.path, '| ip=', req.ip || '');
   res.status(401).json({ error: 'unauthorized' });
 });
+
+// ================== 读接口缓存（记忆页/小屋页加载加速） ==================
+// 记忆页一进去并发 12 个接口，其中 /api/aevum/stats 要分页扫全部记忆（每页 1000 条），
+// 记忆越多越慢——雪反馈"点进去要加载好几秒"（2026-12-12）。
+// 这些数据都是展示型、变化慢，按路径加 TTL 缓存：第二次进入/切回页面基本秒开。
+// 代价：最多 stale 60~120 秒（写操作后不会立刻刷新，可接受）。
+const apiGetCache = new Map();
+const API_CACHE_TTL = {
+  '/api/aevum/stats': 60000,
+  '/api/aevum/books': 60000,
+  '/api/aevum/books/candidates': 60000,
+  '/api/aevum/profile': 120000,
+  '/api/aevum/mo-view': 120000,
+  '/api/aevum/system-context': 120000,
+  '/api/aevum/promises': 60000,
+  '/api/aevum/plans': 60000,
+  '/api/aevum/mozha/count': 60000,
+  '/api/xue-state': 60000,
+  '/api/todos': 30000
+};
+app.use('/api', (req, res, next) => {
+  if (req.method !== 'GET') return next();
+  const ttl = API_CACHE_TTL[req.path];
+  if (!ttl) return next();
+  const key = req.originalUrl;
+  const hit = apiGetCache.get(key);
+  if (hit && Date.now() - hit.at < ttl) {
+    res.setHeader('X-Cache', 'HIT');
+    return res.json(hit.body);
+  }
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    try { apiGetCache.set(key, { at: Date.now(), body }); } catch (e) { /* 忽略 */ }
+    return origJson(body);
+  };
+  next();
+});
 const port = process.env.PORT || 3000;
 
 // ================== 原有 Supabase 配置 ==================
