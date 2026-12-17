@@ -2383,6 +2383,27 @@
       function calPressClear() { clearTimeout(window._calPressTimer); window._calPressTimer = null; }
       function calShowBodyMenu(ds) {
         const old = document.getElementById('calBodyMenu'); if (old) old.remove();
+        // 按"这一天已有什么记录"动态决定显示哪些按钮（雪 12/17）：
+        //  没记录 → 经期开始 / 记录亲密
+        //  已有经期开始 → 经期结束 / 清除经期记录
+        //  已有亲密 → 清除亲密记录
+        const evs = (window.__calBodyEvents || []).filter(e => String(e.date).slice(0, 10) === ds);
+        const inPeriod = (window.__calPeriodCover || new Set()).has(ds);
+        const hasInt = evs.some(e => e.type === 'intimacy');
+        const btnStyle = 'padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;';
+        const delStyle = btnStyle + 'color:#999;';
+        let btns = '';
+        if (!inPeriod) {
+          btns += `<button onclick="calBodyLog('period_start','${ds}')" style="${btnStyle}">🩸 经期开始</button>`;
+        } else {
+          btns += `<button onclick="calBodyLog('period_end','${ds}')" style="${btnStyle}">✓ 经期结束</button>`;
+          btns += `<button onclick="calBodyDeletePeriodAt('${ds}')" style="${delStyle}">🗑 清除经期记录</button>`;
+        }
+        if (!hasInt) {
+          btns += `<button onclick="calBodyLog('intimacy','${ds}')" style="${btnStyle}">💗 记录亲密</button>`;
+        } else {
+          btns += `<button onclick="calBodyDelete('intimacy','${ds}')" style="${delStyle}">🗑 清除亲密记录</button>`;
+        }
         const el = document.createElement('div');
         el.id = 'calBodyMenu';
         el.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:9999;display:flex;align-items:flex-end;justify-content:center;';
@@ -2390,15 +2411,43 @@
           <div style="background:#fff;border-radius:18px 18px 0 0;padding:16px 16px 24px;width:100%;max-width:480px;box-sizing:border-box;">
             <div style="font-size:13px;color:#888;margin-bottom:10px;">${ds} · 记录身体状态</div>
             <div style="display:flex;flex-direction:column;gap:8px;">
-              <button onclick="calBodyLog('period_start','${ds}')" style="padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;">🩸 经期开始</button>
-              <button onclick="calBodyLog('period_end','${ds}')" style="padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;">✓ 经期结束</button>
-              <button onclick="calBodyLog('intimacy','${ds}')" style="padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;">💗 记录亲密</button>
+              ${btns}
               <button onclick="document.getElementById('calBodyMenu').remove()" style="padding:10px;border:none;border-radius:12px;background:#f5f5f5;color:#666;font-size:13px;cursor:pointer;">取消</button>
             </div>
           </div>`;
         el.addEventListener('click', (e) => { if (e.target === el) el.remove(); });
         document.body.appendChild(el);
       }
+      window.calBodyDelete = async (kind, ds) => {
+        const types = kind === 'period' ? ['period_start', 'period_end'] : ['intimacy'];
+        const evs = (window.__calBodyEvents || []).filter(e => String(e.date).slice(0, 10) === ds && types.includes(e.type));
+        try {
+          for (const e of evs) await fetch('/api/body/event/' + e.id, { method: 'DELETE' });
+          const m = document.getElementById('calBodyMenu'); if (m) m.remove();
+          renderCalendar();
+        } catch (e) { alert('网络错误'); }
+      };
+      window.calBodyDeletePeriodAt = async (ds) => {
+        const evs = window.__calBodyEvents || [];
+        const dayOf = (s) => new Date(String(s).slice(0, 10) + 'T00:00:00Z').getTime();
+        const d = dayOf(ds);
+        const starts = evs.filter(e => e.type === 'period_start').sort((a, b) => String(a.date).localeCompare(String(b.date)));
+        let s = null;
+        for (const st of starts) {
+          const st0 = dayOf(st.date);
+          const endEv = evs.filter(e => e.type === 'period_end' && dayOf(e.date) >= st0).sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+          const endT = Math.min(endEv ? dayOf(endEv.date) : st0 + 5 * 86400000, st0 + 5 * 86400000);
+          if (d >= st0 && d <= endT) { s = st; break; }
+        }
+        if (!s) return;
+        const st0 = dayOf(s.date);
+        const delIds = evs.filter(e => (e.type === 'period_start' && e.id === s.id) || (e.type === 'period_end' && dayOf(e.date) >= st0 && dayOf(e.date) <= st0 + 5 * 86400000)).map(e => e.id);
+        try {
+          for (const id of delIds) await fetch('/api/body/event/' + id, { method: 'DELETE' });
+          const m = document.getElementById('calBodyMenu'); if (m) m.remove();
+          renderCalendar();
+        } catch (e) { alert('网络错误'); }
+      };
       window.calShowBodyMenu = calShowBodyMenu;
       window.calBodyLog = async (type, ds) => {
         try {
@@ -2417,15 +2466,17 @@
         card.innerHTML = '<div class="weather-loading">日历加载中…</div>';
         await loadCalendarData();
         // 身体状态 → 日历标记：经期日期红点、亲密日期爱心（2026-12-17）
-        const periodDays = new Set(), intimacyDays = new Set();
+        const periodDays = new Set(), intimacyDays = new Set(), periodCover = new Set();
         let bodyState = null;
         try {
           const bodyRes = await fetch('/api/body/state');
           const bodyData = await bodyRes.json();
           bodyState = bodyData.state || null;
           const bEvs = bodyData.events || [];
+          window.__calBodyEvents = bEvs; // 供长按菜单判断"这天已有什么记录"
           const dMs = 86400000;
           const dayOf = (s) => new Date(String(s).slice(0, 10) + 'T00:00:00Z').getTime();
+          const _todayMs = dayOf(new Date().toISOString().slice(0, 10));
           for (const e of bEvs) {
             const t0 = dayOf(e.date);
             if (!isFinite(t0)) continue;
@@ -2435,9 +2486,13 @@
                 .sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
               let endT = endEv ? dayOf(endEv.date) : t0 + 5 * dMs;
               endT = Math.min(endT, t0 + 5 * dMs); // 最多 6 天
-              for (let t = t0; t <= endT; t += dMs) periodDays.add(new Date(t).toISOString().slice(0, 10));
+              // 红点不能超过今天（雪 12/17：今天才 17 号，之后的日期不该有红点）
+              // periodCover 不设上限：给长按菜单判断"这天在不在经期里"用
+              for (let t = t0; t <= endT; t += dMs) periodCover.add(new Date(t).toISOString().slice(0, 10));
+              for (let t = t0; t <= endT && t <= _todayMs; t += dMs) periodDays.add(new Date(t).toISOString().slice(0, 10));
             }
           }
+          window.__calPeriodCover = periodCover;
         } catch (e) { /* 身体数据失败不影响日历 */ }
         const y = calendarState.year;
         const m = calendarState.month;
@@ -2478,8 +2533,8 @@
               onmousedown="calPressStart('${ds}')" onmouseup="calPressClear()" onmouseleave="calPressClear()"
               style="position:relative;cursor:pointer;padding:6px 0;border-radius:8px;${(isSel || isToday) ? 'background:#ffd3de;' : ''}">
               ${periodDays.has(ds) ? '<span style="position:absolute;top:1px;right:4px;width:6px;height:6px;border-radius:50%;background:#e74c3c;"></span>' : ''}
-              ${intimacyDays.has(ds) ? '<span style="position:absolute;bottom:0;right:2px;font-size:10px;opacity:.85;">💗</span>' : ''}
-              <div style="font-size:14px;color:${(isSel || isToday) ? '#ffffff' : '#333'};font-weight:${(isSel || isToday) ? '600' : '400'};">${d}</div>
+              ${intimacyDays.has(ds) ? '<svg viewBox="0 0 24 24" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:34px;height:34px;pointer-events:none;"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="#ff8fab" stroke="#ff8fab" stroke-width="1.5" stroke-linejoin="round"/></svg>' : ''}
+              <div style="position:relative;font-size:14px;color:${intimacyDays.has(ds) ? '#ffffff' : ((isSel || isToday) ? '#ffffff' : '#333')};font-weight:${(isSel || isToday) ? '600' : '400'};">${d}</div>
               <div style="font-size:10px;color:#e67e22;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${holiday || ''}</div>
               <div style="font-size:10px;color:${(daySum && daySum.net < 0) ? '#e74c3c' : '#2ecc71'};">${daySum && daySum.net !== 0 ? (daySum.net > 0 ? '+' : '') + daySum.net : ''}</div>
               ${tag ? '<div style="font-size:10px;color:#1e90ff;">✦</div>' : ''}
