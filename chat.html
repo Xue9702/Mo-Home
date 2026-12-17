@@ -7827,7 +7827,9 @@
             id: (Number(r.id) % 2000000000) + 1,
             title: '⏰ 默的提醒',
             body: String(r.content || '').slice(0, 120),
-            schedule: { at: new Date(r.remind_at) },
+            // allowWhileIdle 必须 true！否则 Capacitor 插件走 setExact(RTC)（不唤醒设备），
+            // 锁屏/Doze 时闹钟永远不响——雪 12/17 定位的根因。
+            schedule: { at: new Date(r.remind_at), allowWhileIdle: true },
             extra: { reminderId: r.id }
           }));
           await L.schedule({ notifications });
