@@ -2382,6 +2382,9 @@
       }
       function calPressClear() { clearTimeout(window._calPressTimer); window._calPressTimer = null; }
       function calShowBodyMenu(ds) {
+        // 未来的日期不弹菜单（雪 12/17：还没到时间，提前记录感觉怪怪的）
+        const todayCST = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+        if (ds > todayCST) return;
         const old = document.getElementById('calBodyMenu'); if (old) old.remove();
         // 按"这一天已有什么记录"动态决定显示哪些按钮（雪 12/17）：
         //  没记录 → 经期开始 / 记录亲密
@@ -2533,8 +2536,7 @@
               onmousedown="calPressStart('${ds}')" onmouseup="calPressClear()" onmouseleave="calPressClear()"
               style="position:relative;cursor:pointer;padding:6px 0;border-radius:8px;${(isSel || isToday) ? 'background:#ffd3de;' : ''}">
               ${periodDays.has(ds) ? '<span style="position:absolute;top:1px;right:4px;width:6px;height:6px;border-radius:50%;background:#e74c3c;"></span>' : ''}
-              ${intimacyDays.has(ds) ? '<svg viewBox="0 0 24 24" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:34px;height:34px;pointer-events:none;"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="#ff8fab" stroke="#ff8fab" stroke-width="1.5" stroke-linejoin="round"/></svg>' : ''}
-              <div style="position:relative;font-size:14px;color:${intimacyDays.has(ds) ? '#ffffff' : ((isSel || isToday) ? '#ffffff' : '#333')};font-weight:${(isSel || isToday) ? '600' : '400'};">${d}</div>
+              <div style="position:relative;font-size:14px;color:${intimacyDays.has(ds) ? '#ffffff' : ((isSel || isToday) ? '#ffffff' : '#333')};font-weight:${(isSel || isToday) ? '600' : '400'};">${intimacyDays.has(ds) ? '<svg viewBox="0 0 24 24" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:32px;height:32px;pointer-events:none;z-index:0;"><path d="M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5" fill="#ff8fab" stroke="#ff8fab" stroke-width="1.5" stroke-linejoin="round"/></svg>' : ''}<span style="position:relative;z-index:1;">${d}</span></div>
               <div style="font-size:10px;color:#e67e22;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${holiday || ''}</div>
               <div style="font-size:10px;color:${(daySum && daySum.net < 0) ? '#e74c3c' : '#2ecc71'};">${daySum && daySum.net !== 0 ? (daySum.net > 0 ? '+' : '') + daySum.net : ''}</div>
               ${tag ? '<div style="font-size:10px;color:#1e90ff;">✦</div>' : ''}
