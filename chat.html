@@ -2374,6 +2374,43 @@
         }
       }
 
+      // ===== 日历长按：身体状态录入（2026-12-17 雪定：卡片并入日历）=====
+      window._calPressTimer = null;
+      function calPressStart(ds) {
+        clearTimeout(window._calPressTimer);
+        window._calPressTimer = setTimeout(() => { window._calPressTimer = null; calShowBodyMenu(ds); }, 550);
+      }
+      function calPressClear() { clearTimeout(window._calPressTimer); window._calPressTimer = null; }
+      function calShowBodyMenu(ds) {
+        const old = document.getElementById('calBodyMenu'); if (old) old.remove();
+        const el = document.createElement('div');
+        el.id = 'calBodyMenu';
+        el.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:9999;display:flex;align-items:flex-end;justify-content:center;';
+        el.innerHTML = `
+          <div style="background:#fff;border-radius:18px 18px 0 0;padding:16px 16px 24px;width:100%;max-width:480px;box-sizing:border-box;">
+            <div style="font-size:13px;color:#888;margin-bottom:10px;">${ds} · 记录身体状态</div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <button onclick="calBodyLog('period_start','${ds}')" style="padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;">🩸 经期开始</button>
+              <button onclick="calBodyLog('period_end','${ds}')" style="padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;">✓ 经期结束</button>
+              <button onclick="calBodyLog('intimacy','${ds}')" style="padding:12px;border:1px solid #ffd3de;border-radius:12px;background:#fff;color:#e1789a;font-size:14px;cursor:pointer;text-align:left;">💗 记录亲密</button>
+              <button onclick="document.getElementById('calBodyMenu').remove()" style="padding:10px;border:none;border-radius:12px;background:#f5f5f5;color:#666;font-size:13px;cursor:pointer;">取消</button>
+            </div>
+          </div>`;
+        el.addEventListener('click', (e) => { if (e.target === el) el.remove(); });
+        document.body.appendChild(el);
+      }
+      window.calShowBodyMenu = calShowBodyMenu;
+      window.calBodyLog = async (type, ds) => {
+        try {
+          const r = await fetch('/api/body/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type, date: ds }) });
+          if (!r.ok) { const j = await r.json().catch(() => ({})); alert('保存失败：' + (j.error || r.status)); return; }
+          const m = document.getElementById('calBodyMenu'); if (m) m.remove();
+          renderCalendar();
+        } catch (e) { alert('网络错误'); }
+      };
+      window.calPressStart = calPressStart;
+      window.calPressClear = calPressClear;
+
       async function renderCalendar() {
         const card = document.getElementById('calendarCard');
         if (!card) return;
@@ -2381,9 +2418,11 @@
         await loadCalendarData();
         // 身体状态 → 日历标记：经期日期红点、亲密日期爱心（2026-12-17）
         const periodDays = new Set(), intimacyDays = new Set();
+        let bodyState = null;
         try {
           const bodyRes = await fetch('/api/body/state');
           const bodyData = await bodyRes.json();
+          bodyState = bodyData.state || null;
           const bEvs = bodyData.events || [];
           const dMs = 86400000;
           const dayOf = (s) => new Date(String(s).slice(0, 10) + 'T00:00:00Z').getTime();
@@ -2417,6 +2456,9 @@
             <span style="font-size:15px;font-weight:600;color:#333;">${y} 年 ${m} 月</span>
             <button onclick="calendarNextMonth()" style="border:none;background:none;font-size:16px;cursor:pointer;color:#1e90ff;">›</button>
           </div>
+          ${bodyState ? `<div style="font-size:12px;color:#e1789a;text-align:center;margin:-2px 0 6px;line-height:1.6;">
+            ${bodyState.in_period ? `🩸 经期第 ${bodyState.period_day} 天` : (bodyState.last_period ? `距上次经期结束 ${bodyState.last_period.since_days} 天 · 上次持续 ${bodyState.last_period.days} 天` : '')}${bodyState.last_intimacy ? `　💗 距上次亲密 ${bodyState.last_intimacy.days_ago} 天` : ''}
+            <div style="font-size:11px;color:#b0a6c4;margin-top:2px;">长按日期可记录</div></div>` : ''}
           <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:2px;text-align:center;font-size:12px;color:#999;margin-bottom:4px;">
             ${['日','一','二','三','四','五','六'].map(d => `<div>${d}</div>`).join('')}
           </div>
@@ -2431,6 +2473,9 @@
           const isSel = calendarState.selected === ds;
           html += `
             <div onclick="calendarSelectDay('${ds}')"
+              oncontextmenu="event.preventDefault(); calShowBodyMenu('${ds}'); return false;"
+              ontouchstart="calPressStart('${ds}')" ontouchend="calPressClear()" ontouchmove="calPressClear()"
+              onmousedown="calPressStart('${ds}')" onmouseup="calPressClear()" onmouseleave="calPressClear()"
               style="position:relative;cursor:pointer;padding:6px 0;border-radius:8px;${(isSel || isToday) ? 'background:#ffd3de;' : ''}">
               ${periodDays.has(ds) ? '<span style="position:absolute;top:1px;right:4px;width:6px;height:6px;border-radius:50%;background:#e74c3c;"></span>' : ''}
               ${intimacyDays.has(ds) ? '<span style="position:absolute;bottom:0;right:2px;font-size:10px;opacity:.85;">💗</span>' : ''}
@@ -2961,22 +3006,9 @@
             </div>
             <div class="feature-card" style="align-items:flex-start;text-align:left;font-size:13px;color:var(--muted);">
               账本 · 彩蛋 · 虚拟我形象 → 第二期见~
-            </div>
-            <div class="feature-card" id="xueBodyCard" style="align-items:stretch;text-align:left;gap:8px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;">
-                <span style="font-size:15px;font-weight:600;color:var(--dark);">身体状态</span>
-                <span style="font-size:11px;color:var(--muted);">经期 · 亲密</span>
-              </div>
-              <div id="xueBodyState" style="font-size:13px;color:var(--dark);line-height:1.7;">加载中…</div>
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button onclick="bodyLog('period_start')" style="border:1px solid #ffd3de;border-radius:14px;background:#fff;color:#e1789a;padding:6px 12px;font-size:12px;cursor:pointer;">🩸 经期开始</button>
-                <button onclick="bodyLog('period_end')" style="border:1px solid #ffd3de;border-radius:14px;background:#fff;color:#e1789a;padding:6px 12px;font-size:12px;cursor:pointer;">✓ 经期结束</button>
-                <button onclick="bodyLog('intimacy')" style="border:1px solid #ffd3de;border-radius:14px;background:#fff;color:#e1789a;padding:6px 12px;font-size:12px;cursor:pointer;">💗 记录亲密</button>
-              </div>
-              <div id="xueBodyHist" style="font-size:12px;color:var(--muted);line-height:1.8;"></div>
             </div>`;
           window.__todayDiaryEntry = todayEntry ? todayEntry.id : null;
-          renderXueBody();
+          // 身体状态卡片已移到日历（长按日期录入，2026-12-17 雪定）
         } catch (e) {
           box.innerHTML = '<div class="weather-loading">加载失败，请稍后刷新</div>';
         }
