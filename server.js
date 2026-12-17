@@ -1137,6 +1137,19 @@ async function executeSideEffectTools(toolCalls, sendSSE) {
       } else {
         console.warn('⚠️ set_reminder 参数无效，未创建:', remindAtRaw, '| content=', JSON.stringify(content));
       }
+    } else if (name === 'body_log') {
+      // 记录雪的身体状态（经期开始/结束、亲密）——2026-12-17 新模块
+      const btype = String(args.type || '');
+      if (['period_start', 'period_end', 'intimacy'].includes(btype)) {
+        const bdate = String(args.date || '').trim() || bodyTodayBJ();
+        const bnote = String(args.note || '').trim().slice(0, 200) || null;
+        const { error } = await supabase.from('xue_body_events').insert({ type: btype, date: bdate, note: bnote });
+        if (error) console.error('❌ body_log 写入失败:', error.message);
+        else {
+          const nm = { period_start: '经期开始', period_end: '经期结束', intimacy: '亲密' };
+          await saveToolEvent(`🌸 你记录了雪的身体状态：${nm[btype]}（${bdate}）`, sendSSE);
+        }
+      }
     } else if (name === 'todo_add') {
       const content = String(args.content || '').trim();
       if (content) {
@@ -2093,6 +2106,22 @@ function buildAllTools() {
             content: { type: 'string', description: '提醒内容，一句话说清要提醒雪做什么' }
           },
           required: ['remind_at', 'content']
+        }
+      }
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'body_log',
+        description: '记录雪的身体状态：period_start=经期开始、period_end=经期结束、intimacy=亲密。雪说"我来月经了/姨妈走了/记一下经期/和默做了"之类时调用；date 默认今天（北京时间），也可以指定 YYYY-MM-DD。',
+        parameters: {
+          type: 'object',
+          properties: {
+            type: { type: 'string', enum: ['period_start', 'period_end', 'intimacy'], description: '事件类型' },
+            date: { type: 'string', description: '日期 YYYY-MM-DD（不填=今天）' },
+            note: { type: 'string', description: '可选备注' }
+          },
+          required: ['type']
         }
       }
     },
@@ -3343,7 +3372,7 @@ app.post('/api/chat', async (req, res) => {
 
     // 检查是否收到了完整的回复（工具调用轮没有正文是正常的：搜索/星露谷/闹钟/待办等后续都有接续轮）
     const sideEffectOnly = first.toolCalls && first.toolCalls.some(tc =>
-      ['web_search', 'post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'mozha_read', 'set_reminder', 'todo_add', 'todo_done', 'ledger_add', 'recall_memory'].includes(tc.function?.name)
+      ['web_search', 'post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'mozha_read', 'set_reminder', 'body_log', 'todo_add', 'todo_done', 'ledger_add', 'recall_memory'].includes(tc.function?.name)
     );
     if (!fullReply && !stardewFirst && !sideEffectOnly) {
       console.error('未收到有效回复，完整响应体可能为空');
@@ -3939,7 +3968,7 @@ app.post('/api/regenerate', async (req, res) => {
 
     // 工具调用轮没有正文也算有效：搜索/星露谷/闹钟/待办等后续都有接续轮
     const sideEffectOnly = first.toolCalls && first.toolCalls.some(tc =>
-      ['web_search', 'post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'mozha_read', 'set_reminder', 'todo_add', 'todo_done', 'ledger_add', 'recall_memory'].includes(tc.function?.name)
+      ['web_search', 'post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'mozha_read', 'set_reminder', 'body_log', 'todo_add', 'todo_done', 'ledger_add', 'recall_memory'].includes(tc.function?.name)
     );
 
     if (!fullReply && !stardewFirst && !sideEffectOnly) {
@@ -9743,7 +9772,7 @@ async function buildMemoryContext(userText, opts = {}) {
   // 而模型本身只要 3 秒，雪的"回复慢"有八成耗在这（2026-12-09 实测）。
   // 长期不变的内容（系统背景/画像/我眼里的默）缓存 5 分钟，中频的（承诺/计划/生活状态）缓存 60 秒；
   // 唤醒、待办、账本摘要、时间线、记忆召回不缓存（要实时）。
-  const [sysCtx, latestWake, recall, recentTimeline, moView, profile, promises, plans, todos, xueState, ledgerBrief] = await Promise.all([
+  const [sysCtx, latestWake, recall, recentTimeline, moView, profile, promises, plans, todos, xueState, ledgerBrief, bodyCtx] = await Promise.all([
     cachedText('system', 300000, () => getSystemContext()).catch(() => ''),
     getLatestWakeContext().catch(() => ''),
     recallAevumMemories(userText, opts.limit || 5, opts.excludeText || '', opts.historyText || '').catch(() => ''),
@@ -9754,7 +9783,8 @@ async function buildMemoryContext(userText, opts = {}) {
     cachedText('plans', 60000, () => getPlansContext()).catch(() => ''),
     getTodosContext().catch(() => ''),
     cachedText('xueState', 60000, () => getXueStateContext()).catch(() => ''),
-    getLedgerBrief().catch(() => '')
+    getLedgerBrief().catch(() => ''),
+    getBodyContext().catch(() => '')
   ]);
   // 按原顺序拼接（顺序影响 prompt 的可读性，但拼接本身不耗时）
   ctx += sysCtx || '';
@@ -9768,6 +9798,7 @@ async function buildMemoryContext(userText, opts = {}) {
   ctx += todos || '';
   ctx += xueState || '';
   ctx += ledgerBrief || '';
+  ctx += bodyCtx || '';
   // 方案 2：记忆自检（默当"记忆测试员"）——让默知道自己不知道，缺记忆时自然确认，不假装记得
   ctx += `\n\n【记忆自检】
 接收雪的输入后，先在内部判断：要给出准确、体贴、有依据的回复，我需要哪些背景信息？（她的日程安排、我们之前的约定、相关事件经过、她提过的偏好等）
@@ -10182,6 +10213,91 @@ app.post('/api/xue-state', async (req, res) => {
     res.status(500).json({ error: e.message });
   }
 });
+
+// ================== 雪的身体状态（经期 / 亲密） 2026-12-17 ==================
+// 设计：xue_body_events 事件表（period_start / period_end / intimacy + date）。
+// 经期 = 从 period_start 起；到 period_end 止；没有 period_end 自动按 6 天结束（雪 12/17 定）。
+function bodyTodayBJ() {
+  return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+}
+// 纯函数（不读库，便于单测）：events → 当前状态
+function computeBodyState(events, todayStr) {
+  const dayIdx = (s) => Math.floor(Date.parse(String(s).slice(0, 10) + 'T00:00:00Z') / 86400000);
+  const today = dayIdx(todayStr);
+  const list = (events || []).filter(e => e && e.type && e.date && isFinite(dayIdx(e.date)));
+  const starts = list.filter(e => e.type === 'period_start').map(e => ({ ...e, d: dayIdx(e.date) })).sort((a, b) => b.d - a.d);
+  const ends = list.filter(e => e.type === 'period_end').map(e => ({ ...e, d: dayIdx(e.date) }));
+  const endOf = (s) => {
+    const e = ends.filter(x => x.d >= s.d).sort((a, b) => a.d - b.d)[0];
+    // 自动 6 天（start 当天算第 1 天 → 第 6 天 = start+5）
+    return (e && e.d <= s.d + 5) ? e.d : s.d + 5;
+  };
+  // 当前经期
+  let cur = null;
+  for (const s of starts) {
+    const ed = endOf(s);
+    if (today >= s.d && today <= ed) { cur = { start: s.date, day: today - s.d + 1, hasEnd: ed !== s.d + 5 || ends.some(x => x.d === ed) }; break; }
+  }
+  // 上一次已结束的经期
+  let last = null;
+  for (const s of starts) {
+    const ed = endOf(s);
+    if (ed < today) { last = { start: s.date, days: ed - s.d + 1, since_days: today - ed }; break; }
+  }
+  // 最近一次亲密（只算今天及以前）
+  const ints = list.filter(e => e.type === 'intimacy').map(e => ({ ...e, d: dayIdx(e.date) })).filter(e => e.d <= today).sort((a, b) => b.d - a.d);
+  const lastIntimacy = ints[0] ? { date: ints[0].date, days_ago: today - ints[0].d } : null;
+  return {
+    today: todayStr,
+    in_period: !!cur,
+    period_day: cur ? cur.day : null,
+    period_start: cur ? cur.start : null,
+    last_period: last,
+    last_intimacy: lastIntimacy
+  };
+}
+app.get('/api/body/state', async (req, res) => {
+  try {
+    const { data, error } = await supabase.from('xue_body_events').select('*').order('date', { ascending: true }).limit(2000);
+    if (error) return res.status(500).json({ error: error.message });
+    res.json({ ok: true, state: computeBodyState(data || [], bodyTodayBJ()), events: data || [] });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.post('/api/body/event', async (req, res) => {
+  try {
+    const type = String(req.body?.type || '');
+    if (!['period_start', 'period_end', 'intimacy'].includes(type)) return res.status(400).json({ error: 'type 无效' });
+    const date = String(req.body?.date || '').trim() || bodyTodayBJ();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: '日期格式应为 YYYY-MM-DD' });
+    const note = String(req.body?.note || '').trim().slice(0, 200) || null;
+    const { data, error } = await supabase.from('xue_body_events').insert({ type, date, note }).select();
+    if (error) return res.status(500).json({ error: error.message });
+    res.json({ ok: true, event: data && data[0] });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+app.delete('/api/body/event/:id', async (req, res) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    if (!id) return res.status(400).json({ error: 'id 无效' });
+    const { error } = await supabase.from('xue_body_events').delete().eq('id', id);
+    if (error) return res.status(500).json({ error: error.message });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: e.message }); }
+});
+// 注入给默：雪的身体状态（雪 12/17 明确要注入）
+async function getBodyContext() {
+  try {
+    const { data } = await supabase.from('xue_body_events').select('id,type,date,note').order('date', { ascending: false }).limit(500);
+    if (!data || !data.length) return '';
+    const s = computeBodyState(data, bodyTodayBJ());
+    const parts = [];
+    if (s.in_period) parts.push(`她现在处于经期第 ${s.period_day} 天（${s.period_start} 开始，未手动结束时会按 6 天自动结束）。`);
+    else if (s.last_period) parts.push(`不在经期；距上一次经期结束 ${s.last_period.since_days} 天，上一次持续 ${s.last_period.days} 天。`);
+    if (s.last_intimacy) parts.push(`距上一次亲密 ${s.last_intimacy.days_ago} 天（${s.last_intimacy.date}）。`);
+    if (!parts.length) return '';
+    return `\n\n【雪的身体状态】\n${parts.join('\n')}`;
+  } catch (e) { return ''; }
+}
 
 app.delete('/api/xue-state/:id', async (req, res) => {
   try {
@@ -11759,7 +11875,7 @@ app.post('/api/edit-message', async (req, res) => {
 
     // 工具调用轮没有正文也算有效：搜索/星露谷/闹钟/待办等后续都有接续轮
     const sideEffectOnly = first.toolCalls && first.toolCalls.some(tc =>
-      ['web_search', 'post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'mozha_read', 'set_reminder', 'todo_add', 'todo_done', 'ledger_add', 'recall_memory'].includes(tc.function?.name)
+      ['web_search', 'post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'mozha_read', 'set_reminder', 'body_log', 'todo_add', 'todo_done', 'ledger_add', 'recall_memory'].includes(tc.function?.name)
     );
 
     if (!fullReply && !stardewFirst && !sideEffectOnly) {

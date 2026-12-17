@@ -2379,6 +2379,27 @@
         if (!card) return;
         card.innerHTML = '<div class="weather-loading">日历加载中…</div>';
         await loadCalendarData();
+        // 身体状态 → 日历标记：经期日期红点、亲密日期爱心（2026-12-17）
+        const periodDays = new Set(), intimacyDays = new Set();
+        try {
+          const bodyRes = await fetch('/api/body/state');
+          const bodyData = await bodyRes.json();
+          const bEvs = bodyData.events || [];
+          const dMs = 86400000;
+          const dayOf = (s) => new Date(String(s).slice(0, 10) + 'T00:00:00Z').getTime();
+          for (const e of bEvs) {
+            const t0 = dayOf(e.date);
+            if (!isFinite(t0)) continue;
+            if (e.type === 'intimacy') intimacyDays.add(String(e.date).slice(0, 10));
+            if (e.type === 'period_start') {
+              const endEv = bEvs.filter(x => x.type === 'period_end' && dayOf(x.date) >= t0)
+                .sort((a, b) => String(a.date).localeCompare(String(b.date)))[0];
+              let endT = endEv ? dayOf(endEv.date) : t0 + 5 * dMs;
+              endT = Math.min(endT, t0 + 5 * dMs); // 最多 6 天
+              for (let t = t0; t <= endT; t += dMs) periodDays.add(new Date(t).toISOString().slice(0, 10));
+            }
+          }
+        } catch (e) { /* 身体数据失败不影响日历 */ }
         const y = calendarState.year;
         const m = calendarState.month;
         const first = new Date(y, m - 1, 1);
@@ -2410,7 +2431,9 @@
           const isSel = calendarState.selected === ds;
           html += `
             <div onclick="calendarSelectDay('${ds}')"
-              style="cursor:pointer;padding:6px 0;border-radius:8px;${(isSel || isToday) ? 'background:#ffd3de;' : ''}">
+              style="position:relative;cursor:pointer;padding:6px 0;border-radius:8px;${(isSel || isToday) ? 'background:#ffd3de;' : ''}">
+              ${periodDays.has(ds) ? '<span style="position:absolute;top:1px;right:4px;width:6px;height:6px;border-radius:50%;background:#e74c3c;"></span>' : ''}
+              ${intimacyDays.has(ds) ? '<span style="position:absolute;bottom:0;right:2px;font-size:10px;opacity:.85;">💗</span>' : ''}
               <div style="font-size:14px;color:${(isSel || isToday) ? '#ffffff' : '#333'};font-weight:${(isSel || isToday) ? '600' : '400'};">${d}</div>
               <div style="font-size:10px;color:#e67e22;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${holiday || ''}</div>
               <div style="font-size:10px;color:${(daySum && daySum.net < 0) ? '#e74c3c' : '#2ecc71'};">${daySum && daySum.net !== 0 ? (daySum.net > 0 ? '+' : '') + daySum.net : ''}</div>
@@ -2938,8 +2961,22 @@
             </div>
             <div class="feature-card" style="align-items:flex-start;text-align:left;font-size:13px;color:var(--muted);">
               账本 · 彩蛋 · 虚拟我形象 → 第二期见~
+            </div>
+            <div class="feature-card" id="xueBodyCard" style="align-items:stretch;text-align:left;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;">
+                <span style="font-size:15px;font-weight:600;color:var(--dark);">身体状态</span>
+                <span style="font-size:11px;color:var(--muted);">经期 · 亲密</span>
+              </div>
+              <div id="xueBodyState" style="font-size:13px;color:var(--dark);line-height:1.7;">加载中…</div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button onclick="bodyLog('period_start')" style="border:1px solid #ffd3de;border-radius:14px;background:#fff;color:#e1789a;padding:6px 12px;font-size:12px;cursor:pointer;">🩸 经期开始</button>
+                <button onclick="bodyLog('period_end')" style="border:1px solid #ffd3de;border-radius:14px;background:#fff;color:#e1789a;padding:6px 12px;font-size:12px;cursor:pointer;">✓ 经期结束</button>
+                <button onclick="bodyLog('intimacy')" style="border:1px solid #ffd3de;border-radius:14px;background:#fff;color:#e1789a;padding:6px 12px;font-size:12px;cursor:pointer;">💗 记录亲密</button>
+              </div>
+              <div id="xueBodyHist" style="font-size:12px;color:var(--muted);line-height:1.8;"></div>
             </div>`;
           window.__todayDiaryEntry = todayEntry ? todayEntry.id : null;
+          renderXueBody();
         } catch (e) {
           box.innerHTML = '<div class="weather-loading">加载失败，请稍后刷新</div>';
         }
@@ -2966,6 +3003,45 @@
         }
       }
       window.saveMyDiary = saveMyDiary;
+
+      // ===== 身体状态（经期 / 亲密）2026-12-17 =====
+      async function renderXueBody() {
+        const el = document.getElementById('xueBodyState');
+        if (!el) return;
+        try {
+          const r = await fetch('/api/body/state');
+          const d = await r.json();
+          const s = d.state || {};
+          let html = '';
+          if (s.in_period) html += `🩸 经期第 <b>${s.period_day}</b> 天（${s.period_start} 开始）`;
+          else if (s.last_period) html += `距上次经期结束 <b>${s.last_period.since_days}</b> 天 · 上次持续 ${s.last_period.days} 天`;
+          else html += '还没有经期记录';
+          if (s.last_intimacy) html += `<br>💗 距上次亲密 ${s.last_intimacy.days_ago} 天（${s.last_intimacy.date}）`;
+          el.innerHTML = html;
+          const hist = document.getElementById('xueBodyHist');
+          if (hist) {
+            const nm = { period_start: '经期开始', period_end: '经期结束', intimacy: '亲密' };
+            const evs = (d.events || []).slice(-5).reverse();
+            hist.innerHTML = evs.map(e => `<span style="margin-right:10px;">${e.date} · ${nm[e.type] || e.type} <span onclick="bodyDel(${e.id})" style="cursor:pointer;color:#e1789a;">✕</span></span>`).join('');
+          }
+        } catch (e) { el.textContent = '加载失败'; }
+      }
+      async function bodyLog(type, date) {
+        try {
+          const r = await fetch('/api/body/event', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ type, date: date || undefined })
+          });
+          if (!r.ok) { const j = await r.json().catch(() => ({})); alert('保存失败：' + (j.error || r.status)); return; }
+          renderXueBody();
+        } catch (e) { alert('网络错误'); }
+      }
+      async function bodyDel(id) {
+        try { await fetch('/api/body/event/' + id, { method: 'DELETE' }); renderXueBody(); } catch (e) { /* ignore */ }
+      }
+      window.bodyLog = bodyLog;
+      window.bodyDel = bodyDel;
 
       // 设置虚拟雪的活动状态
       async function setVirtualActivity(activity) {
