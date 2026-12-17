@@ -1,5 +1,5 @@
 {
-  "version": "0.4.5",
+  "version": "0.4.6",
   "apkUrl": "https://github.com/Xue9702/Mo-Home/releases/latest/download/mo-home.apk",
-  "notes": "修复 Android 16 上整屏上移（标题顶进状态栏、底部导航压住版本号）：targetSdk 36 → 35，重新启用边到边逃生门"
+  "notes": "修复本地通知/闹钟不响：补 Android 精确闹钟权限（SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM 等）"
 }
