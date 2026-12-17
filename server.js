@@ -10290,12 +10290,19 @@ async function getBodyContext() {
     const { data } = await supabase.from('xue_body_events').select('id,type,date,note').order('date', { ascending: false }).limit(500);
     if (!data || !data.length) return '';
     const s = computeBodyState(data, bodyTodayBJ());
-    const parts = [];
-    if (s.in_period) parts.push(`她现在处于经期第 ${s.period_day} 天（${s.period_start} 开始，未手动结束时会按 6 天自动结束）。`);
-    else if (s.last_period) parts.push(`不在经期；距上一次经期结束 ${s.last_period.since_days} 天，上一次持续 ${s.last_period.days} 天。`);
-    if (s.last_intimacy) parts.push(`距上一次亲密 ${s.last_intimacy.days_ago} 天（${s.last_intimacy.date}）。`);
-    if (!parts.length) return '';
-    return `\n\n【雪的身体状态】\n${parts.join('\n')}`;
+    // 雪 12/17 定：上下文只说"第几天/过去了几天"，不给日期、不给括号解释（默看到日期会下意识去算）
+    //   【雪的身体状态】她现在处于经期第3天
+    //   距离上一次经期结束已过去7天   ← 有上一次经期记录才多这一行
+    //   【亲密记录】距离上一次亲密已过去7天
+    const lines = [];
+    if (s.in_period) lines.push(`【雪的身体状态】她现在处于经期第${s.period_day}天`);
+    if (s.last_period) {
+      if (s.in_period) lines.push(`距离上一次经期结束已过去${s.last_period.since_days}天`);
+      else lines.push(`【雪的身体状态】距离上一次经期结束已过去${s.last_period.since_days}天`);
+    }
+    if (s.last_intimacy) lines.push(`【亲密记录】距离上一次亲密已过去${s.last_intimacy.days_ago}天`);
+    if (!lines.length) return '';
+    return `\n\n${lines.join('\n')}`;
   } catch (e) { return ''; }
 }
 
