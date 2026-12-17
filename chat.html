@@ -1531,22 +1531,7 @@
               <span style="margin-left:auto;font-size:12px;color:#999;">独立人设 · 不接记忆 · 仅存10轮</span>
             </div>
 
-            <!-- 开启提醒（浏览器通知） -->
-            <div class="setting-card" style="cursor:default;">
-              <span id="notifyIcon"></span>
-              <div style="flex:1;min-width:0;cursor:pointer;" onclick="enableNotifications()">
-                <div class="card-title">开启提醒</div>
-                <div style="font-size:11px;color:#b0a6c4;margin-top:2px;">锁屏也能收到默的闹钟推送</div>
-              </div>
-              <span style="display:flex;align-items:center;gap:8px;">
-                <span id="notifyStatus" style="font-size:12px;color:#999;"></span>
-                <label class="mo-switch">
-                  <input type="checkbox" id="notifySwitch" onchange="toggleNotifications(this.checked)">
-                  <span class="mo-slider"></span>
-                </label>
-              </span>
-            </div>
-
+            <!-- 开启提醒（浏览器通知）已删除：WebView 里没有 window.Notification，这个开关永远不可用 -->
             <!-- 闹钟提醒 -->
             <div class="setting-card" onclick="openReminderModal()">
               <span id="reminderIcon"></span>
@@ -1574,16 +1559,7 @@
               <span id="toolsStatus" style="font-size:12px;color:#999;">设置</span>
             </div>
 
-            <!-- 手机推送（APK 后台通知） -->
-            <div class="setting-card" style="cursor:default;">
-              <span id="fcmIcon"></span>
-              <div style="flex:1;min-width:0;cursor:pointer;" onclick="registerFcmPush()">
-                <div class="card-title">手机推送</div>
-                <div style="font-size:11px;color:#b0a6c4;margin-top:2px;">App 完全关闭时，默的消息和闹钟也能送到锁屏</div>
-              </div>
-              <span id="fcmStatus" style="font-size:12px;color:#999;">检测中…</span>
-            </div>
-
+            <!-- 手机推送（FCM）已删除：国内没有 GMS 代理收不到 FCM，闹钟走本地通知 -->
             <!-- 记忆索引（人物 / 谓词） -->
             <div class="setting-card" onclick="openIndexModal()">
               <span id="indexIcon"></span>
@@ -1932,8 +1908,8 @@
         if (indexIconSpan && !indexIconSpan.hasChildNodes()) {
           indexIconSpan.appendChild(createTagIcon());
         }
-        refreshNotifyState();
-        refreshFcmStatus();
+        // 通知设置卡片已删除（Web Push 框在 WebView 永远不可用；FCM 框国内 GMS 不通）
+        // refreshNotifyState() / refreshFcmStatus() 不再调用（对应 DOM 已删）
         const testWindowIconSpan = document.getElementById('testWindowIcon');
         if (testWindowIconSpan && !testWindowIconSpan.hasChildNodes()) {
           testWindowIconSpan.appendChild(createTestWindowIcon());
@@ -8750,7 +8726,7 @@ let fullReply = '', fullThinking = '', lastThinkChunk = '';
           else {
             loadHistory();
             setTimeout(syncLocalReminders, 1500);
-            setTimeout(registerFcmPush, 2500);
+            // FCM 自动注册已移除（设置页的「手机推送」框删了；国内 GMS 不通，FCM 永远收不到）
           }
           userInput.focus(); loginError.style.display = 'none';
           if (!window._pollStarted) { window._pollStarted = true; setInterval(pollNotifications, 25000); }
