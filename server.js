@@ -3930,7 +3930,7 @@ app.post('/api/regenerate', async (req, res) => {
     const regenUserContent = userContent;
     const chatMessages = [
       { role: 'system', content: systemPrompt },
-      ...trimHistoryToChars(filteredHistory, 5000).map(msg => ({ role: msg.role, content: trimContextMessage(msg.content) })),
+      ...trimHistoryToChars(filteredHistory, 5000).map(msg => llmHistoryMessage(msg)),
       { role: 'user', content: regenUserContent }
     ];
 
@@ -6446,7 +6446,7 @@ app.post('/api/shadow-push', async (req, res) => {
       moodContext,
       longingContext
     );
-    const contextMessages = (await loadLatestHistory(1, 16)).map(m => ({ role: m.role, content: trimContextMessage(m.content) }));
+    const contextMessages = (await loadLatestHistory(1, 16)).map(m => llmHistoryMessage(m));
     const moodLine = moodSnapshot && moodSnapshot.moodWord
       ? `你此刻的心情：${moodSnapshot.moodWord.word}（数值 ${homeState.mo_mood || 60}/100）${moodSnapshot.moodWord.reason ? `（${String(moodSnapshot.moodWord.reason).slice(0, 40)}）` : ''}`
       : `你当前的心情：${homeState.mo_mood || 60}`;
@@ -7832,6 +7832,21 @@ function trimContextMessage(content, maxLen = 1000) {
   const s = String(content || '');
   if (s.length <= maxLen) return s;
   return s.slice(0, maxLen) + '\n…（消息过长，已截断）';
+}
+
+// 把一条历史消息转成能安全发给 DeepSeek 的 message。
+// ⚠️ 2026-12-26：历史里的工具事件是 role='tool'（12-12 从 assistant 改的），
+// DeepSeek 的 tool 角色要求配对 tool_call_id —— 直接发会被 400：
+//   messages[3]: missing field `tool_call_id`
+// 唤醒 / 重新生成 / 编辑重发 这三条路之前没映射；聊天主路径 buildHistoryMessages 做了。
+// 统一映射：tool → assistant + 〔系统事件〕前缀（与聊天路径一致）。
+function llmHistoryMessage(msg, maxLen = 1000) {
+  const raw = String(msg.content || '');
+  const isToolEvt = msg.role === 'tool' || (msg.role === 'assistant' && raw.startsWith('\u2063【工具事件】'));
+  if (isToolEvt) {
+    return { role: 'assistant', content: `〔系统事件〕${msg.role === 'tool' ? raw : raw.slice(7)}` };
+  }
+  return { role: msg.role, content: trimContextMessage(raw, maxLen) };
 }
 
 // 相对时间标签：模型对"5小时前"的敏感度远高于"23:41"这种绝对时间戳。
@@ -11844,7 +11859,7 @@ app.post('/api/edit-message', async (req, res) => {
     // 9. 构建发送给模型的完整消息列表（system + 过滤后的历史 + 编辑后的用户消息）
     const chatMessages = [
       { role: 'system', content: systemPrompt },
-      ...trimHistoryToChars(filteredHistory, 5000).map(msg => ({ role: msg.role, content: trimContextMessage(msg.content) })),
+      ...trimHistoryToChars(filteredHistory, 5000).map(msg => llmHistoryMessage(msg)),
       { role: 'user', content: newContent.trim() }
     ];
 
