@@ -15,7 +15,8 @@ name: Wake ping (shadow push)
 
 on:
   schedule:
-    - cron: '*/10 0-15,23 * * *'
+    # 等价于 '*/10 0-15,23 * * *'（写展开形式，2026-12-26 改一次强制 GitHub 重新索引 schedule）
+    - cron: '*/10 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,23 * * *'
   workflow_dispatch:
 
 concurrency:
