@@ -6439,8 +6439,12 @@ async function handleSleepGuard(timeInfo) {
   const lcMs = lastUser?.created_at ? new Date(lastUser.created_at).getTime() : 0;
 
   // 她最后一条消息含「晚安」→ 今晚停（只看她发的：role=user）
+  // ⚠️ 不管 active 与否都要把 "今晚已晚安" 记下（否则 2:00 第一次 tick 只是返回，
+  //    下一次 tick 看到 active=false/无记录 → 又会开始管束）
   if (lastUser && String(lastUser.content || '').includes('晚安')) {
-    if (st.active) await saveSleepGuardState({ active: false, stopped_at: nowISO, stop_reason: 'goodnight' });
+    if (st.active || st.stop_reason !== 'goodnight') {
+      await saveSleepGuardState({ active: false, stopped_at: nowISO, stop_reason: 'goodnight' });
+    }
     return { handled: true, body: { status: 'sleep_guard_stop', reason: 'goodnight' } };
   }
 
