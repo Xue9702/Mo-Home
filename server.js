@@ -6368,6 +6368,11 @@ async function saveSleepGuardState(patch) {
   const { error } = await supabase.from('sleep_guard_state').upsert({ id: 1, ...patch, updated_at: new Date().toISOString() }, { onConflict: 'id' });
   if (error) console.warn('sleep_guard_state 写入失败:', error.message);
 }
+// 熬夜管束行动日志（雪 12-26 要）：每次催睡记一条；不写 mo_actions（那边是白天 5 次上限的计数来源）
+async function saveSleepGuardLog(entry) {
+  const { error } = await supabase.from('sleep_guard_log').insert(entry);
+  if (error) console.warn('sleep_guard_log 写入失败（先跑 setup_sleep_guard.sql 里新加的表）:', error.message);
+}
 async function getLastUserMessageForGuard() {
   const { data } = await supabase.from('messages').select('id, content, created_at')
     .eq('session_id', 1).eq('role', 'user').eq('visible', true)
@@ -6487,6 +6492,7 @@ async function handleSleepGuard(timeInfo) {
     const decision = await callSleepGuardModel(llmMessages);
     if (decision === null) {
       // 模型调用失败：兜底 10 分钟后再试（这轮不打扰她）
+      await saveSleepGuardLog({ night, round: rounds, wake_at: nowISO, next_minutes: 10, stop: false, message: null });
       await saveSleepGuardState({ last_wake_at: nowISO, next_wake_at: new Date(now + 10 * 60000).toISOString(), rounds });
       return { handled: true, body: { status: 'sleep_guard_error', reason: 'model_call_failed' } };
     }
@@ -6504,6 +6510,9 @@ async function handleSleepGuard(timeInfo) {
       });
       await addNotification('默', message.length > 60 ? message.slice(0, 60) + '…' : message, 'wake');
     }
+
+    // 熬夜管束行动日志（雪 12-26 要）：这一轮默选了「几分钟后」还是「今晚不再唤醒」
+    await saveSleepGuardLog({ night, round: rounds, wake_at: nowISO, next_minutes: stop ? null : nextMinutes, stop, message: message || null });
 
     await saveSleepGuardState({
       rounds,
@@ -6863,6 +6872,22 @@ app.get('/api/actions', async (req, res) => {
       .select('*')
       .order('created_at', { ascending: false })
       .limit(50);
+    if (error) return res.json({ entries: [] });
+    res.json({ entries: data || [] });
+  } catch (e) {
+    res.json({ entries: [] });
+  }
+});
+
+// 熬夜管束行动日志（雪 12-26 要）：每次夜间催睡 —— 第几次、默选了几分钟 / 是否结束今晚、说了什么
+app.get('/api/sleep-guard/log', async (req, res) => {
+  try {
+    const limit = Math.min(parseInt(req.query.limit || '30', 10) || 30, 100);
+    const { data, error } = await supabase
+      .from('sleep_guard_log')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
     if (error) return res.json({ entries: [] });
     res.json({ entries: data || [] });
   } catch (e) {
