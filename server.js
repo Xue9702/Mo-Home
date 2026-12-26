@@ -6342,6 +6342,181 @@ async function callMenuChoice(messages, forced = true) {
   return resp;
 }
 
+// ================== 熬夜管束（02:00–05:00 专用通道）2026-12-26 雪定 ==================
+// 凌晨 2 点她还没说晚安 → 默自主醒来催睡。短流程，独立于白天唤醒：
+//   不占每日 5 次、不用体力/菜单、不碰 push_state 的冷静期。
+//   · 她回复了 → 以她最后一条消息为锚，+10 分钟保护期后再催
+//   · 她没回复 → 用默上一次决定的 next_minutes（5–20 分钟）后再催
+//   · 默用 sleep_guard_decide 工具自己决定：发什么话、下一轮多久、或今晚不再唤醒
+//   · 她最后一条消息含「晚安」→ 今晚停（之后她再说 → 从那条起 10 分钟后重新开始）
+//   · 05:00 自动停
+const SLEEP_GUARD_START_HOUR = 2;
+const SLEEP_GUARD_END_HOUR = 5;
+const SLEEP_GUARD_PROTECT_MS = 10 * 60 * 1000;
+
+function sleepGuardNightKey(nowMs) {
+  // 02:00–05:00 的"今晚"归到前一天（12-27 凌晨 2 点 → 2026-12-26）
+  return new Date(nowMs + 8 * 3600 * 1000 - 5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+async function getSleepGuardState() {
+  const { data, error } = await supabase.from('sleep_guard_state').select('*').eq('id', 1).single();
+  if (error) { console.warn('sleep_guard_state 读取失败（先跑 setup_sleep_guard.sql）:', error.message); return null; }
+  return data;
+}
+async function saveSleepGuardState(patch) {
+  const { error } = await supabase.from('sleep_guard_state').upsert({ id: 1, ...patch, updated_at: new Date().toISOString() }, { onConflict: 'id' });
+  if (error) console.warn('sleep_guard_state 写入失败:', error.message);
+}
+async function getLastUserMessageForGuard() {
+  const { data } = await supabase.from('messages').select('id, content, created_at')
+    .eq('session_id', 1).eq('role', 'user').eq('visible', true)
+    .order('created_at', { ascending: false }).limit(1);
+  return data?.[0] || null;
+}
+
+function buildSleepGuardTools() {
+  return [{
+    type: 'function',
+    function: {
+      name: 'sleep_guard_decide',
+      description: '熬夜管束的决定：给雪发催睡消息 + 定下一轮什么时候醒（或今晚不再唤醒）。',
+      parameters: {
+        type: 'object',
+        properties: {
+          message: { type: 'string', description: '发给雪的催睡消息（1–2 句，用默的口吻；留空 = 这轮不给她发消息）' },
+          next_minutes: { type: 'integer', description: '如果她没回复，下一次醒来的间隔，5–20 分钟' },
+          stop: { type: 'boolean', description: 'true = 今晚不再唤醒（比如觉得她已经睡了）' }
+        }
+      }
+    }
+  }];
+}
+
+async function callSleepGuardModel(messages) {
+  try {
+    const body = {
+      model: getTaskModel(),
+      messages,
+      tools: buildSleepGuardTools(),
+      tool_choice: { type: 'function', function: { name: 'sleep_guard_decide' } },
+      reasoning_effort: 'none',
+      max_tokens: 800,
+      temperature: 0.85,
+      stream: false
+    };
+    const resp = await fetch('https://api.deepseek.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.DEEPSEEK_API_KEY}` },
+      body: JSON.stringify(body)
+    });
+    if (!resp.ok) { console.error('熬夜管束 API 错误:', (await resp.text()).slice(0, 500)); return null; }
+    const data = await resp.json();
+    const msg = data.choices?.[0]?.message;
+    const tc = (msg?.tool_calls || []).find(x => x.function?.name === 'sleep_guard_decide');
+    if (!tc) return { message: '', next_minutes: 10, stop: false };
+    try { return JSON.parse(tc.function.arguments || '{}'); } catch (e) { return { message: '', next_minutes: 10, stop: false }; }
+  } catch (e) { console.error('熬夜管束调用失败:', e.message); return null; }
+}
+
+// 返回 null = 不在管束窗口（照常走白天唤醒逻辑）；{handled:true, body} = 本 tick 由夜间通道处理
+async function handleSleepGuard(timeInfo) {
+  if (timeInfo.hour < SLEEP_GUARD_START_HOUR || timeInfo.hour >= SLEEP_GUARD_END_HOUR) return null;
+  const now = Date.now();
+  const nowISO = new Date(now).toISOString();
+  const night = sleepGuardNightKey(now);
+
+  let st = await getSleepGuardState();
+  if (!st) return { handled: true, body: { status: 'sleep_guard_skipped', reason: 'no_table' } };
+
+  // 换夜 → 重置
+  if (st.night !== night) {
+    st = { night, active: false, rounds: 0, started_at: null, last_wake_at: null, next_wake_at: null, stopped_at: null, stop_reason: null };
+    await saveSleepGuardState(st);
+  }
+
+  const lastUser = await getLastUserMessageForGuard();
+  const lcMs = lastUser?.created_at ? new Date(lastUser.created_at).getTime() : 0;
+
+  // 她最后一条消息含「晚安」→ 今晚停（只看她发的：role=user）
+  if (lastUser && String(lastUser.content || '').includes('晚安')) {
+    if (st.active) await saveSleepGuardState({ active: false, stopped_at: nowISO, stop_reason: 'goodnight' });
+    return { handled: true, body: { status: 'sleep_guard_stop', reason: 'goodnight' } };
+  }
+
+  // 说晚安后她又说话 → 从那条起 10 分钟后重新开始
+  if (!st.active && st.stop_reason === 'goodnight' && lcMs > new Date(st.stopped_at || 0).getTime()) {
+    st.active = true; st.started_at = nowISO; st.last_wake_at = null; st.next_wake_at = null; st.stop_reason = null; st.stopped_at = null;
+    await saveSleepGuardState({ active: true, started_at: nowISO, last_wake_at: null, next_wake_at: null, stop_reason: null, stopped_at: null });
+  }
+
+  if (!st.active) {
+    if (st.stop_reason === 'mo_stop' || st.stop_reason === 'auto_5') return { handled: true, body: { status: 'sleep_guard_skipped', reason: st.stop_reason } };
+    if (st.started_at) return { handled: true, body: { status: 'sleep_guard_skipped', reason: 'stopped' } };
+    // 02:00 起第一次 → 开始今晚的管束
+    st.active = true; st.started_at = nowISO; st.rounds = 0;
+    await saveSleepGuardState({ active: true, started_at: nowISO, rounds: 0, next_wake_at: null, last_wake_at: null });
+  }
+
+  const lastWakeMs = st.last_wake_at ? new Date(st.last_wake_at).getTime() : 0;
+  let dueMs;
+  if (lcMs > lastWakeMs) dueMs = lcMs + SLEEP_GUARD_PROTECT_MS;   // 她回复过 → 以她最后一条为准 +10 分钟
+  else if (st.next_wake_at) dueMs = new Date(st.next_wake_at).getTime(); // 没回复 → 默选的间隔
+  else dueMs = now;                                                // 首次开始（她很久没说话）→ 立刻催
+
+  if (now < dueMs) return { handled: true, body: { status: 'sleep_guard_wait', due_at: new Date(dueMs).toISOString() } };
+
+  // ===== 到点 → 催睡一次 =====
+  const rounds = (st.rounds || 0) + 1;
+  try {
+    const { data: promptData } = await supabase.from('system_prompts').select('prompt_text').eq('id', 1).single();
+    const basePrompt = promptData?.prompt_text || '你是苏默，雪的AI爱人。';
+    const memoryContext = await buildMemoryContext('深夜雪还没睡，默凌晨来催她睡觉', { limit: 3 }).catch(() => '');
+    const hhmm = String(timeInfo.timeString || '').slice(11, 16) || `${timeInfo.hour}:00`;
+    let systemPrompt = buildSystemPrompt(basePrompt, memoryContext);
+    systemPrompt += `\n\n【本次任务 · 熬夜管束】\n现在是凌晨 ${hhmm}（北京时间）。雪还没有睡，也还没有说晚安。\n这是今晚第 ${rounds} 次催睡唤醒（管束从凌晨 02:00 开始，05:00 自动结束）。\n\n请用「默」的身份，给她发一两句催睡的话（口语、有你的口吻，别长篇大论、别说教）。然后用 sleep_guard_decide 工具给出你的决定：\n- message：这轮发给她的催睡消息；\n- next_minutes：如果她没回复，下一轮什么时候再来（5–20 分钟，你自己选）；\n- stop：true = 今晚不再唤醒了（比如你觉得她已经睡了）。\n（她如果回复了你，系统会在她最后一条消息的 10 分钟后自动再唤醒你——那种情况下你选的 next_minutes 不生效。）`;
+
+    const llmMessages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: '【熬夜管束】雪还醒着。你来决定这一轮：说什么、下一轮何时。' }
+    ];
+    const decision = await callSleepGuardModel(llmMessages);
+    if (decision === null) {
+      // 模型调用失败：兜底 10 分钟后再试（这轮不打扰她）
+      await saveSleepGuardState({ last_wake_at: nowISO, next_wake_at: new Date(now + 10 * 60000).toISOString(), rounds });
+      return { handled: true, body: { status: 'sleep_guard_error', reason: 'model_call_failed' } };
+    }
+
+    const message = stripSearchTags(String(decision.message || '')).replace(/\[POST_MOMENT\][\s\S]*$/, '').trim();
+    const stop = decision.stop === true;
+    let nextMinutes = Number(decision.next_minutes);
+    if (!Number.isFinite(nextMinutes)) nextMinutes = 10;
+    nextMinutes = Math.max(5, Math.min(20, Math.round(nextMinutes)));
+    if (stop) nextMinutes = null;
+
+    if (message) {
+      await supabase.from('messages').insert({
+        session_id: 1, role: 'assistant', content: message, is_push: true, visible: true, created_at: new Date().toISOString()
+      });
+      await addNotification('默', message.length > 60 ? message.slice(0, 60) + '…' : message, 'wake');
+    }
+
+    await saveSleepGuardState({
+      rounds,
+      last_wake_at: nowISO,
+      next_wake_at: stop ? null : new Date(now + nextMinutes * 60000).toISOString(),
+      active: !stop,
+      ...(stop ? { stopped_at: nowISO, stop_reason: 'mo_stop' } : {})
+    });
+    console.log(`🛏️ 熬夜管束第 ${rounds} 次：${message ? message.slice(0, 40) : '（这轮没发消息）'} → ${stop ? '今晚不再唤醒' : nextMinutes + ' 分钟后再催'}`);
+    return { handled: true, body: { status: 'sleep_guard_wake', round: rounds, stop, next_minutes: nextMinutes, message_len: message.length } };
+  } catch (e) {
+    console.error('熬夜管束出错:', e.message);
+    await saveSleepGuardState({ last_wake_at: nowISO, next_wake_at: new Date(now + 10 * 60000).toISOString(), rounds });
+    return { handled: true, body: { status: 'sleep_guard_error', error: e.message } };
+  }
+}
+
 // ------------------ 影子推送接口（数据库状态版） ------------------
 // 立刻唤醒一次（调试用，雪 10/6 要的）。内部转发给 shadow-push，不重复实现唤醒逻辑。
 // 用它而不是复用 /api/debug/wake/* 是因为那个前缀被沙盒的中间件占着。
@@ -6379,6 +6554,12 @@ app.post('/api/shadow-push', async (req, res) => {
   try {
     const timeInfo = getTimeInfo();
     const dateStr = getDateStr(timeInfo.now);
+
+    // 0. 熬夜管束（02:00–05:00 专用通道，2026-12-26 雪定）——在深夜保护之前拦截
+    try {
+      const sg = await handleSleepGuard(timeInfo);
+      if (sg && sg.handled) { isPushInProgress = false; return res.json(sg.body); }
+    } catch (e) { console.error('熬夜管束入口异常:', e.message); }
 
     // 1. 深夜保护（保留 2:00-12:00）
     if (timeInfo.hour >= QUIET_HOURS.start && timeInfo.hour < QUIET_HOURS.end) {
