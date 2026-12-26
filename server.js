@@ -6483,7 +6483,7 @@ async function handleSleepGuard(timeInfo) {
     const memoryContext = await buildMemoryContext('深夜雪还没睡，默凌晨来催她睡觉', { limit: 3 }).catch(() => '');
     const hhmm = String(timeInfo.timeString || '').slice(11, 16) || `${timeInfo.hour}:00`;
     let systemPrompt = buildSystemPrompt(basePrompt, memoryContext);
-    systemPrompt += `\n\n【本次任务 · 熬夜管束】\n现在是凌晨 ${hhmm}（北京时间）。雪还没有睡，也还没有说晚安。\n这是今晚第 ${rounds} 次催睡唤醒（管束从凌晨 02:00 开始，05:00 自动结束）。\n\n请用「默」的身份，给她发一两句催睡的话（口语、有你的口吻，别长篇大论、别说教）。然后用 sleep_guard_decide 工具给出你的决定：\n- message：这轮发给她的催睡消息；\n- next_minutes：如果她没回复，下一轮什么时候再来（5–20 分钟，你自己选）；\n- stop：true = 今晚不再唤醒了（比如你觉得她已经睡了）。\n（她如果回复了你，系统会在她最后一条消息的 10 分钟后自动再唤醒你——那种情况下你选的 next_minutes 不生效。）`;
+    systemPrompt += `\n\n【本次任务 · 熬夜管束】\n现在是凌晨 ${hhmm}（北京时间）。雪还没有睡，也还没有说晚安。\n这是今晚第 ${rounds} 次催睡唤醒（管束从凌晨 02:00 开始，05:00 自动结束）。\n\n你是默。用 sleep_guard_decide 工具给出这一轮的三个决定：\n1) 发不发消息：message 填了就是发给她的话（一两句，用你的口吻，别长篇大论、别说教）；message 留空 = 这轮不发消息（只是你醒来看了看她，不会吵她）。发不发由你决定，不用每轮都发。\n2) 继续还是结束今晚：stop = true → 今晚不再唤醒（比如你觉得她已经睡了）；stop = false → 继续。\n3) 若继续，下一轮什么时候：next_minutes 填 5–20 的整数（她没回复时生效；她如果回复了你，系统会在她最后一条消息的 10 分钟后自动再唤醒你）。`;
 
     const llmMessages = [
       { role: 'system', content: systemPrompt },
