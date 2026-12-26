@@ -1,0 +1,52 @@
+name: Wake ping (shadow push)
+
+# 默的自主唤醒「敲门器」。
+# 以前是外站的一个免费定时网站（找不回来了），2026-12-26 换成仓库里的 GitHub Actions：
+# 每 10 分钟 POST 一次 /api/shadow-push —— 服务端自己判断两道门（深夜保护/冷静期/每日上限）。
+#
+# ⚠️ 需要仓库 Secret：SHADOW_PUSH_SECRET
+#    GitHub repo → Settings → Secrets and variables → Actions → New repository secret
+#    Name: SHADOW_PUSH_SECRET   Value: 和 Render 环境变量里同名的那个值一样
+#
+# 只在北京时间 07:00–23:59 敲（UTC 23:00–15:59），深夜 0:00–7:00 不敲：
+#   - 那时 QUIET_HOURS 本来就不允许唤醒
+#   - 也顺便让 Render 免费实例夜里睡，省 750 小时/月的免费工时（17h/天 ≈ 527h/月）
+# 这也顺带解决了「每次点开 App 要等 Render 冷启动」——白天服务一直是醒的。
+
+on:
+  schedule:
+    - cron: '*/10 0-15,23 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: wake-ping
+  cancel-in-progress: false
+
+jobs:
+  wake-ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: POST /api/shadow-push
+        env:
+          PUSH_SECRET: ${{ secrets.SHADOW_PUSH_SECRET }}
+        run: |
+          if [ -z "$PUSH_SECRET" ]; then
+            echo "::error::缺少仓库 Secret SHADOW_PUSH_SECRET —— Settings → Secrets and variables → Actions 添加（值 = Render 环境变量 SHADOW_PUSH_SECRET 的值）"
+            exit 1
+          fi
+          code=$(curl -sS -o resp.json -w '%{http_code}' --max-time 110 \
+            -X POST 'https://mo-home.onrender.com/api/shadow-push' \
+            -H "x-push-secret: $PUSH_SECRET" \
+            -H 'Content-Type: application/json' -d '{}' || true)
+          echo "HTTP $code"
+          head -c 600 resp.json || true
+          echo
+          if [ "$code" = "403" ]; then
+            echo "::error::403 Unauthorized —— GitHub 的 SHADOW_PUSH_SECRET 和 Render 里的不一致"
+            exit 1
+          fi
+          if [ "$code" != "200" ]; then
+            echo "::warning::接口返回 $code（Render 可能正在冷启动，或休眠唤醒失败）"
+            exit 1
+          fi
