@@ -1,25 +1,17 @@
 name: Wake ping (shadow push)
 
-# 默的自主唤醒「敲门器」。
-# 以前是外站的一个免费定时网站（找不回来了），2026-12-26 换成仓库里的 GitHub Actions：
-# 每 10 分钟 POST 一次 /api/shadow-push —— 服务端自己判断两道门（深夜保护/冷静期/每日上限）。
+# 默的自主唤醒「敲门器」——手动测试用（workflow_dispatch）。
 #
-# ⚠️ 需要仓库 Secret：SHADOW_PUSH_SECRET
-#    GitHub repo → Settings → Secrets and variables → Actions → New repository secret
-#    Name: SHADOW_PUSH_SECRET   Value: 和 Render 环境变量里同名的那个值一样
+# 2026-12-27：GitHub Actions 的 schedule 弃用 —— 实测 19 小时只触发 3 次（还不在 cron 点上）。
+# 现在定时敲门改由 Cloudflare Worker Cron Trigger 负责（worker: mo-home-wake-cron）：
+#   */10 0-15,23 * * *   白天 07:00–23:59（北京）每 10 分钟
+#   */5 18-20 * * *      熬夜管束窗口 02:00–04:59（北京）每 5 分钟
+#   （Cloudflare cron 用 UTC；Worker 带 secret SHADOW_PUSH_SECRET 调 /api/shadow-push）
+# 这个文件只保留手动触发（Actions → Wake ping → Run workflow），方便随时手测一次。
 #
-# 两条 cron：
-#   · 白天 07:00–23:59（UTC 23:00–15:59）每 10 分钟 —— 正常自主唤醒
-#   · 熬夜管束 02:00–04:59（UTC 18–20）每 5 分钟 —— 凌晨催睡专用通道
-#     05:00–07:00、00:00–02:00 不敲 → Render 夜里可以睡，省 750 小时/月免费工时
-#   · 白天每 10 分钟有请求 →服务不睡 → 点开 App 不用等冷启动。
+# ⚠️ 仍需仓库 Secret：SHADOW_PUSH_SECRET（workflow_dispatch 用）
 
 on:
-  schedule:
-    # 白天：UTC 0-15 点 + 23 点 = 北京 07:00–23:59
-    - cron: '*/10 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,23 * * *'
-    # 熬夜管束窗口：UTC 18–20 点 = 北京 02:00–04:59
-    - cron: '*/5 18-20 * * *'
   workflow_dispatch:
 
 concurrency:
