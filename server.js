@@ -486,10 +486,10 @@ function buildSystemParts(basePrompt, memoryContext = '', momentsContext = '', w
 const TOOL_CALL_RULE = `
 
 【工具调用规则（重要）】
-- 记账、发动态、设闹钟、添加/完成待办、写默札、控制玩具这类工具，调用后本轮就结束了，系统不会再让你补一段话。
-- 所以：**如果有想对雪说的话（回应、关心、解释、承诺），必须先写进正文再调用工具，或与工具调用同轮一起输出**；不要"先在脑子里说要说什么、然后只调用工具"——那样工具执行完本轮结束，雪只看到工具事件，收不到你的话。
-- 调用工具的那一轮，正文可以很短（一句"记好啦~"），但不能为空。
-- 例外：web_search（联网搜索）与 stardew_*（农场行动）调用后系统会带你继续下一轮，这类工具调用轮可以没有正文。`;
+- 记账、发动态、设闹钟、添加/完成待办、写默札、控制玩具这类工具：**这一轮直接调用就行**，不用硬把话说完——系统执行完工具后，会把**真实执行结果**放在第二轮交给你，你再接着对雪说。
+- 第二轮你会看到「【系统 · 工具执行结果】」：成功就自然应下来/收尾；失败（或没记上）就如实说，别假装成功。
+- 用工具时，正文可以先写一句短的，也可以不写。不想调用工具时，正常回话就好。
+- 例外：web_search（联网搜索）、recall_memory（翻记忆）、mozha_read（翻默札）、stardew_*（农场行动）调用后系统也会带你继续下一轮。`;
 
 function buildSystemPrompt(basePrompt, memoryContext = '', momentsContext = '', weatherContext = '', gapText = '', moodContext = '', longingContext = '') {
   const p = buildSystemParts(basePrompt, memoryContext, momentsContext, weatherContext, gapText, moodContext, longingContext);
@@ -1022,6 +1022,34 @@ function gardenViewText(views) {
     .filter((v) => v && v.lines && v.lines.length)
     .map((v) => v.lines.join('；'))
     .join('\n');
+}
+
+// ===== 2026-12-28：记账两轮 + 漏调兜底 helpers =====
+// 两轮：副作用工具执行完 → 把真实执行结果作为第二轮交给默（它就知道成没成功，不再“嘴上说记好了”）
+// 兜底：她这句话有金额信号，但第一轮没调用 ledger_add → 强制 tool_choice 补调一次
+const SIMPLE_SIDE_TOOLS = ['post_moment', 'toy_control', 'kisstoy_control', 'mozha_write', 'set_reminder', 'body_log', 'todo_add', 'todo_done', 'ledger_add'];
+
+function looksLikeLedgerText(text) {
+  const s = String(text || '');
+  // 1) 明确的金额单位
+  if (/\d+(?:\.\d+)?\s*(?:元|块钱|块|¥|￥)/.test(s)) return true;
+  // 2) 钱相关动作/名词 + 数字
+  if (/(?:收入|到账|进账|稿费|工资|尾款|定金|花了|付了|付款|下单|买了|点了|支出|消费|记账)/.test(s) && /\d+(?:\.\d+)?/.test(s)) return true;
+  return false;
+}
+
+async function getMaxMessageIdNow() {
+  try {
+    const { data } = await supabase.from('messages').select('id').order('id', { ascending: false }).limit(1);
+    return data?.[0]?.id || 0;
+  } catch (e) { return 0; }
+}
+
+async function getToolTextsSince(id) {
+  try {
+    const { data } = await supabase.from('messages').select('id, content').eq('role', 'tool').gt('id', id).order('id', { ascending: true }).limit(20);
+    return (data || []).map(m => String(m.content || '')).filter(Boolean);
+  } catch (e) { return []; }
 }
 
 async function executeSideEffectTools(toolCalls, sendSSE) {
@@ -1697,7 +1725,7 @@ function mergeToolDelta(cur, delta) {
 // 调用 DeepSeek（流式）。bufferContent=true 时先缓存可见内容，结束时统一返回，
 // 避免把 [SEARCH_QUERY] 这类工具标签直接流给前端；思考内容始终实时转发。
 // recordStream=true 时记录"当前活跃回复流快照"（Capacitor 切后台补看半截用）
-async function callDeepSeekStream(chatMessages, sendSSE, { bufferContent = false, tools = null, recordStream = false } = {}) {
+async function callDeepSeekStream(chatMessages, sendSSE, { bufferContent = false, tools = null, recordStream = false, toolChoice = 'auto' } = {}) {
   if (recordStream) {
     activeStreamSnapshot = { content: '', updatedAt: Date.now(), thinking: '', active: true };
     clearTimeout(activeStreamTimer);
@@ -1711,7 +1739,7 @@ async function callDeepSeekStream(chatMessages, sendSSE, { bufferContent = false
     body: JSON.stringify({
       model: getMainModel(),
       messages: chatMessages,
-      ...(tools ? { tools, tool_choice: 'auto' } : {}),
+      ...(tools ? { tools, tool_choice: toolChoice } : {}),
       reasoning_effort: getThinkingLevel(),
       temperature: getCreativity(),
       max_tokens: 8192,
@@ -3396,6 +3424,7 @@ app.post('/api/chat', async (req, res) => {
       mozhaRead = mozha.read;
     }
     // v3.1 函数调用：动态/玩具/默札副作用；默札翻阅走第二轮
+    const toolEventMaxIdBefore = await getMaxMessageIdNow();
     const toolSideEffects = await executeSideEffectTools(first.toolCalls, sendSSE);
     if (toolSideEffects.mozhaRead) mozhaRead = true;
     // 纯工具调用且没有任何可见文字时，补一句收尾，避免空白气泡
@@ -3508,6 +3537,46 @@ app.post('/api/chat', async (req, res) => {
       await flushBufferedContent(first.contentBuffer, sendSSE, 16, 60, first.contentSent || 0);
       console.log('📊 流式读取完成，fullReply 长度:', fullReply.length, 'fullThinking 长度:', fullThinking.length);
     }
+
+    // ================== 2026-12-28：记账两轮 + 漏调兜底 ==================
+    // 两轮：副作用工具执行完 → 把真实执行结果作为第二轮交给默（知道成没成功）
+    // 兜底：这句话有金额信号但第一轮没调 ledger_add → 强制 tool_choice 补调一次
+    try {
+      let sideCalls = (first.toolCalls || []).filter(tc => SIMPLE_SIDE_TOOLS.includes(tc.function?.name));
+      const ledgerWasCalled = (first.toolCalls || []).some(tc => tc.function?.name === 'ledger_add');
+
+      if (!ledgerWasCalled && looksLikeLedgerText(finalUserContent)) {
+        console.warn('🩹 记账漏调兜底：检测到金额信号但没调用 ledger_add → 强制补调');
+        const forced = await callDeepSeekStream(chatMessages, sendSSE, {
+          bufferContent: true,
+          tools: buildAllTools(),
+          toolChoice: { type: 'function', function: { name: 'ledger_add' } },
+          recordStream: false
+        });
+        const fcs = (forced && forced.toolCalls) || [];
+        if (fcs.length) {
+          await executeSideEffectTools(fcs, sendSSE);
+          sideCalls = sideCalls.concat(fcs);
+        }
+      }
+
+      if (sideCalls.length) {
+        // 工具执行后新产生的「工具事件」= 真实执行结果（saveToolEvent 写 role='tool' 的 messages）
+        const toolTexts = await getToolTextsSince(toolEventMaxIdBefore);
+        if (toolTexts.length) {
+          const secondMsgs = [
+            ...chatMessages,
+            { role: 'assistant', content: fullReply || '（已调用工具）' },
+            { role: 'user', content: `【系统 · 工具执行结果】\n${toolTexts.map(t => '- ' + t).join('\n')}\n\n（这是你刚才调用的工具系统的真实执行结果。请用「默」的口吻自然接着对雪说——成功就应下来；失败就如实说没成功，别假装。不要重复你前面已经说过的话，简短一点。）` }
+          ];
+          const second = await callDeepSeekStream(secondMsgs, sendSSE, { bufferContent: false, recordStream: false });
+          if (second && !second.error && second.fullReply) {
+            fullReply = (fullReply ? fullReply + '\n\n' : '') + second.fullReply;
+            if (second.fullThinking) fullThinking = (fullThinking ? fullThinking + '\n' : '') + second.fullThinking;
+          }
+        }
+      }
+    } catch (e) { console.error('记账两轮/兜底失败（不影响已发出的回复）:', e.message); }
 
     // Aevum：本轮对话归属当前语义事件块（30 分钟窗口，不阻塞回复）
     const aevumEpisode = await getOrOpenEpisode();
@@ -4835,18 +4904,12 @@ async function logWakeAction(entry) {
 async function addNotification(title, body, source) {
   try {
     const { data } = await supabase.from('notifications').insert({ title, body, source, read: false }).select('id').single();
-    const nid = data?.id;
-    // 默的唤醒/贴贴消息：同步发 FCM，App 完全关闭也能在锁屏收到
-    if ((source === 'wake' || source === 'hug') && nid) {
-      sendFcmPush(title, body)
-        .then(sent => {
-          // FCM 已送达手机的，标记 push_sent，页面轮询不再重复弹
-          if (sent > 0) {
-            return supabase.from('notifications').update({ push_sent: true }).eq('id', nid);
-          }
-        })
-        .catch(e => console.error('FCM 通知推送失败:', e.message));
-    }
+    // 2026-12-28：删掉 wake/hug 的 FCM 推送分支。
+    // 病根：FCM 在国内连不上（GMS 要代理），但 FCM 服务器仍会「接受」→ successCount>0 →
+    // 这里就把 push_sent 标成 true → 前端轮询（只弹 !push_sent 的）直接跳过 → 本地通知永远不弹。
+    // 雪 12-27 的唤醒消息 #312 就是这样没收到通知的。
+    // 现在：唤醒/贴贴通知只靠 App 的轮询（25s 一次）→ LocalNotifications 本地通知。
+    // （闹钟走的是手机本地定时 AlarmManager，与这里无关，所以它一直好使。）
   } catch (e) {
     console.error('通知写入失败:', e.message);
   }
