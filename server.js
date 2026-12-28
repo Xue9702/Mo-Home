@@ -8984,7 +8984,9 @@ ${openListText}
         max_tokens: 6000,
         temperature: 0.4,
         stream: false
-      })
+      }),
+      // 2026-12-28：没超时会挂死（游标提取卡在 3107 的元凶）→ 3 分钟必超时，失败不推游标、可重试
+      signal: AbortSignal.timeout(180000)
     });
     if (!resp.ok) {
       const errText = await resp.text();
@@ -9143,6 +9145,7 @@ const AEVUM_EXTRACT_BATCH = 16;
 const AEVUM_EXTRACT_MIN_PENDING = 8;
 const AEVUM_EXTRACT_MAX_WAIT_MS = 10 * 60 * 1000;
 let aevumExtractRunning = false;
+let aevumExtractStartedAt = 0;
 
 function rawRowsToExtractTexts(rows) {
   const texts = [];
@@ -9157,8 +9160,15 @@ function rawRowsToExtractTexts(rows) {
 }
 
 async function maybeExtractAevumByCursor(force = false) {
-  if (aevumExtractRunning) return 0;
+  if (aevumExtractRunning) {
+    // 看门狗：某次提取挂死 >6 分钟（比如模型请求没超时）→ 强制放开，允许重试
+    if (Date.now() - aevumExtractStartedAt > 6 * 60 * 1000) {
+      console.warn('⚠️ 游标提取卡死超过 6 分钟，强制放开重试');
+      aevumExtractRunning = false;
+    } else return 0;
+  }
   aevumExtractRunning = true;
+  aevumExtractStartedAt = Date.now();
   try {
     const { data: st, error: stErr } = await supabase.from('aevum_extract_state').select('*').eq('id', 1).single();
     if (stErr || !st) {
@@ -9199,7 +9209,11 @@ async function maybeExtractAevumByCursor(force = false) {
       }
       total += n || 0;
     }
-    if (failed) return total;
+    if (failed) {
+      // 失败不推游标；1 分钟后再试（不等 5 分钟的定时检查）
+      setTimeout(() => { maybeExtractAevumByCursor(true).catch(() => {}); }, 60000);
+      return total;
+    }
     const lastId = rows[rows.length - 1].id;
     const now = new Date().toISOString();
     const { error: upErr } = await supabase.from('aevum_extract_state').upsert({ id: 1, last_raw_id: lastId, last_extracted_at: now, updated_at: now }, { onConflict: 'id' });
