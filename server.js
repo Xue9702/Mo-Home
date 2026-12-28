@@ -3559,18 +3559,9 @@ app.post('/api/chat', async (req, res) => {
       console.error('保存助手消息失败:', assistantError);
     }
 
-    // Aevum 自动提取：每 10 轮触发一次（攒批，省调用；10 轮内信息在聊天记录可见，无需即时提取）
-    dialogueExtractCount++;
-    if (dialogueExtractCount >= 10) {
-      dialogueExtractCount = 0;
-      const episodeTexts = await getEpisodeRecentExchanges(aevumEpisodeId, 12);
-      const extractInput = [
-        ...episodeTexts,
-        { role: 'user', content: finalUserContent, time: new Date().toISOString() },
-        { role: 'assistant', content: fullReply, time: new Date().toISOString() }
-      ];
-      deferTask('记忆提取', 9000, () => extractAevumMemories(extractInput, aevumEpisodeId));
-    }
+    // Aevum 自动提取（2026-12-28 改游标制）：不再靠内存 10 轮计数 / 当前 episode 12 条。
+    // 游标之后的所有 raw 都会被按 episode 分组提取（详见 maybeExtractAevumByCursor 注释）。
+    deferTask('记忆提取', 9000, () => maybeExtractAevumByCursor());
 
     // 情绪：每轮轻量通道（教程漏斗）——本地词典扫描（零 LLM）→ 大波动立即评（primary）/ 否则入 secondary 队列
     // 三个后台任务统一延迟启动，避免和下一轮对话抢资源（见 deferTask 注释）
@@ -4672,8 +4663,7 @@ async function flushSecondary() {
 setInterval(() => { flushSecondary().catch(() => {}); }, 30 * 60 * 1000);
 
 // 对话后入口：情绪漏斗（教程阶段 4.4）——本地词典扫描（零 LLM）分诊
-// 提取节奏计数：每 10 轮对话触发一次记忆提取（省调用；10 轮内信息在聊天记录可见）
-let dialogueExtractCount = 0;
+// （2026-12-28：记忆提取改成 DB 游标制，见 maybeExtractAevumByCursor；不再用内存计数）
 //   大波动（显著情绪词命中）→ 立即 LLM 评分写 primary 事件
 //   弱/无波动 → 入 secondary 队列（30 分钟批处理统一评分累积）
 // 每轮对话都走本通道（词典扫描零成本）；LLM 只在"立即评"或"批处理"时调用
@@ -8492,6 +8482,33 @@ function rrfFuse(rankedLists, k = 60) {
 }
 
 // 召回：向量相似度取活跃记忆；向量不可用时退回关键词匹配
+// ── 召回关键词候选（2026-12-28 新增）──────────────────────────────────────────
+// 旧逻辑：把整句按标点切开当关键词 → 永远是整句 → ilike 不命中（关键词通道形同虚设）
+// 新：先中文 2/3-gram 滑窗（滤掉带虚词的；"八字课" → 八字/字课），再补整句 token；最多 24 个
+const RECALL_KW_STOP = new Set(['哈哈','呵呵','嘿嘿','嗯嗯','好的','好吧','可以','什么','怎么','这个','那个','就是','还是','我们','你们','他们','自己','觉得','知道','感觉','好像','真的','没有','已经','现在','今天','明天','昨天','时候','一下','一点','一会','不是','但是','所以','因为','然后','而且','还有','如果','的话','这样','那样','为什么','东西','事情','一个','一些','有点','好多','很多','喜欢','之前','可以']);
+const RECALL_KW_BAD = /[的了呢吗啊吧嘛呀哦嗯哈啦哇呗噢]/;
+function extractRecallKeywords(q) {
+  const raw = String(q || '');
+  const out = [];
+  const add = (w) => {
+    const s = String(w || '').replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+    if (s.length < 2 || s.length > 30) return;
+    if (RECALL_KW_STOP.has(s)) return;
+    if (!out.includes(s)) out.push(s);
+  };
+  const clean = raw.replace(/[^\u4e00-\u9fa5A-Za-z0-9]/g, '');
+  for (const n of [2, 3]) {
+    for (let i = 0; i + n <= clean.length && out.length < 60; i++) {
+      const w = clean.slice(i, i + n);
+      if (RECALL_KW_BAD.test(w)) continue;
+      add(w);
+    }
+  }
+  // 原先的整句 token 仍保留（可能是「八字课」这种干净词）
+  for (const w of raw.replace(/[，。！？,.!?~、\s]+/g, ' ').split(' ')) add(w);
+  return out.slice(0, 24);
+}
+
 async function recallAevumMemories(text, limit = 5, excludeText = '', historyText = '') {
   const q = String(text || '').trim();
   if (!q) return '';
@@ -8510,17 +8527,10 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
     if (excludeNorm && excludeNorm.length >= 20) {
       excludeEmbedding = await getEmbedding(String(excludeText).slice(0, 500)).catch(() => null);
     }
-    // 关键词：拆出更多候选（含 2 字以上词 + 整句短语），embedding 失败时靠它们兜底
-    const kwCandidates = q.replace(/[，。！？,.!?~、\s]+/g, ' ').split(' ').filter(w => w.length >= 2);
-    // 无分隔时按常见双字词滑动取，保证中文短句也有词可查
-    if (!kwCandidates.length && q.replace(/[，。！？,.!?~\s]+/g, '').length >= 4) {
-      const clean = q.replace(/[，。！？,.!?~\s]+/g, '');
-      for (let i = 0; i + 2 <= clean.length && kwCandidates.length < 8; i++) {
-        const w = clean.slice(i, i + 2);
-        if (!kwCandidates.includes(w)) kwCandidates.push(w);
-      }
-    }
-    const keywords = kwCandidates.slice(0, 8); // embedding 缺失时放宽到 8 个，提高命中
+    // 关键词候选（2026-12-28 改）：原来按标点切出来的是整句（"之前买的那两本书都到了"）→ ilike 整句永不命中，
+    // 关键词通道形同虚设。现在保留整句 token + 中文 2/3-gram 滑窗（"八字课" → 八字/字课），并滤掉口水词。
+    // 上限 16 个；embedding 正常时它与向量路做 RRF 融合，embedding 失败时靠它兜底。
+    const keywords = extractRecallKeywords(q);
     // 向量 + 关键词并行召回，按 id 合并去重
     const [vecRes, kwRes] = await Promise.all([
       (async () => {
@@ -8552,8 +8562,8 @@ async function recallAevumMemories(text, limit = 5, excludeText = '', historyTex
           .from('aevum_memories')
           .select('*')
           .eq('status', 'active')
-          .or(keywords.map(k => `content.ilike.%${k}%`).join(','))
-          .limit(12);
+          .or(keywords.map(k => `content.ilike.%${k}%,title.ilike.%${k}%`).join(','))
+          .limit(30);
         return { rows: data || [] };
       })()
     ]);
@@ -9120,6 +9130,95 @@ ${openListText}
     return finish(0);
   }
 }
+
+// ================== Aevum 记忆提取 · 游标制（2026-12-28 改）====================
+// 旧：内存 dialogueExtractCount 每 10 轮触发 + getEpisodeRecentExchanges(当前 episode, 12)
+//     → 服务休眠/重启计数归零；episode 30 分钟静默就切新 → 触发时早已换 episode → 对话永久漏提
+// 新：DB 游标 aevum_extract_state.last_raw_id（跨重启不丢）。
+//     · 聊天后 / 每 5 分钟：看游标之后有没有 ≥ AEVUM_EXTRACT_MIN_PENDING 条 raw，或距上次提取 ≥10 分钟
+//     · 取游标之后最多 AEVUM_EXTRACT_BATCH 条 raw → 按 episode 分组 → 解析回原文对话 → extractAevumMemories
+//     · 成功后游标推到本批最后一条 raw id；API/解析失败不推 → 下次重试（不漏）
+//     · 还有积压 → 15 秒后自动续跑下一批（用于回填 12-20 以来的 110 条）
+const AEVUM_EXTRACT_BATCH = 16;
+const AEVUM_EXTRACT_MIN_PENDING = 8;
+const AEVUM_EXTRACT_MAX_WAIT_MS = 10 * 60 * 1000;
+let aevumExtractRunning = false;
+
+function rawRowsToExtractTexts(rows) {
+  const texts = [];
+  for (const row of rows || []) {
+    const raw = String(row.content || '');
+    const sep = raw.indexOf('\n助手说：');
+    if (sep === -1) continue;
+    texts.push({ role: 'user', content: raw.slice(0, sep).replace(/^雪说：/, '').trim(), time: row.created_at || null });
+    texts.push({ role: 'assistant', content: raw.slice(sep + '\n助手说：'.length).trim(), time: row.created_at || null });
+  }
+  return texts;
+}
+
+async function maybeExtractAevumByCursor(force = false) {
+  if (aevumExtractRunning) return 0;
+  aevumExtractRunning = true;
+  try {
+    const { data: st, error: stErr } = await supabase.from('aevum_extract_state').select('*').eq('id', 1).single();
+    if (stErr || !st) {
+      console.warn('⚠️ aevum_extract_state 读取失败（先跑 setup_aevum_extract_state.sql）:', stErr ? stErr.message : '');
+      return 0;
+    }
+    const cursor = Number(st.last_raw_id) || 0;
+    const { data: rows, error: rErr } = await supabase
+      .from('aevum_raw')
+      .select('id, episode_id, content, created_at')
+      .gt('id', cursor)
+      .order('id', { ascending: true })
+      .limit(AEVUM_EXTRACT_BATCH);
+    if (rErr || !rows || !rows.length) return 0;
+
+    const lastAt = st.last_extracted_at ? new Date(st.last_extracted_at).getTime() : 0;
+    const waited = Date.now() - lastAt;
+    if (!force && rows.length < AEVUM_EXTRACT_MIN_PENDING && waited < AEVUM_EXTRACT_MAX_WAIT_MS) return 0;
+
+    const groups = new Map();
+    for (const r of rows) {
+      const k = r.episode_id == null ? 'null' : String(r.episode_id);
+      if (!groups.has(k)) groups.set(k, { episodeId: r.episode_id == null ? null : r.episode_id, rows: [] });
+      groups.get(k).rows.push(r);
+    }
+    let total = 0;
+    let failed = false;
+    for (const g of groups.values()) {
+      const texts = rawRowsToExtractTexts(g.rows);
+      if (!texts.length) continue;
+      const res = await extractAevumMemories(texts, g.episodeId, { debug: true });
+      const dbg = res && typeof res === 'object' ? res.debug : null;
+      const n = res && typeof res === 'object' ? (res.extracted || 0) : (res || 0);
+      if (dbg && (dbg.apiError || dbg.parseError)) {
+        failed = true;
+        console.error('⚠️ 游标提取本批失败（不推游标，下轮重试）:', dbg.apiError || dbg.parseError);
+        break;
+      }
+      total += n || 0;
+    }
+    if (failed) return total;
+    const lastId = rows[rows.length - 1].id;
+    const now = new Date().toISOString();
+    const { error: upErr } = await supabase.from('aevum_extract_state').upsert({ id: 1, last_raw_id: lastId, last_extracted_at: now, updated_at: now }, { onConflict: 'id' });
+    if (upErr) { console.error('aevum_extract_state 游标写入失败:', upErr.message); return total; }
+    console.log(`📚 游标提取：raw ${cursor}→${lastId}（${rows.length} 条），新增 ${total} 条记忆`);
+    const { count: remain } = await supabase.from('aevum_raw').select('id', { count: 'exact', head: true }).gt('id', lastId);
+    if (remain > 0) setTimeout(() => { maybeExtractAevumByCursor(true).catch(e => console.error('游标提取续跑失败:', e.message)); }, 15000);
+    return total;
+  } catch (e) {
+    console.error('游标提取异常:', e.message);
+    return 0;
+  } finally {
+    aevumExtractRunning = false;
+  }
+}
+
+// 定期检查积压（含重启后回填）；启动 20 秒后先强制跑一次
+setInterval(() => { maybeExtractAevumByCursor().catch(() => {}); }, 5 * 60 * 1000);
+setTimeout(() => { maybeExtractAevumByCursor(true).catch(() => {}); }, 20000);
 
 // ---------- 记忆书关联候选（三级阈值：合并 ≥0.85 / 关联 ≥0.70 / 召回 ≥0.3） ----------
 function cosineSim(a, b) {
@@ -10030,6 +10129,7 @@ async function buildMemoryContext(userText, opts = {}) {
 对照上面注入的记忆逐项检查：
 - 全部到位 → 正常回复
 - 存在影响回复准确性或体贴度的缺口 → 先判断：是"雪从未说过此事"，还是"记忆没能召回"？若是前者或不确定，用自然的方式向她确认（如"我记得你之前说过……？"），不要假装记得；若你确实记得此事但上面没有记录，可以简短地承认记不清、向她核实
+- ⚠️ 雪提到"之前/上次/前几天/我们商量过/我跟你说过"的事，而上面没有相关记忆 → **先用 recall_memory 工具翻一翻**（query 用她说的关键词，如"八字课""买书"），翻完再回答；不要一上来就说"没印象/你什么时候对这个感兴趣"，翻过仍没有才如实说记不清
 - 缺口只影响装饰性细节（如具体时间点、小习惯）→ 不必提起
 - 若召回的记忆与当前话题矛盾、或明显与话题不相关，可酌情向她说明
 （这是一条自我检查准则，正常融入回复，不要点破它）`;
